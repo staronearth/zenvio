@@ -10,11 +10,23 @@ use uuid::Uuid;
 use zenvio_protocol::{
     A2aTask, A2aTaskStatus, AgentConfigSummary, ApprovalActionType, ApprovalDecisionInput,
     ApprovalDecisionKind, ApprovalDecisionOutput, ApprovalRequest, ApprovalStatus, Conversation,
-    ConversationKind, DelegationDecision, DelegationRule, DeliveryState, LlmProviderKind,
-    McpServerSummary, McpToolPolicy, McpTransport, MessageEnvelope, MessageType, OutboxItem,
-    OutboxStatus, Principal, PrincipalKind, PrincipalStatus, SaveAgentConfigInput,
-    SendMessageInput, SendMessageOutput, SyncCursor, WorkbenchSnapshot,
+    ConversationKind, CreateConversationInput, DelegationDecision, DelegationRule, DeliveryState,
+    LlmProviderKind, McpServerSummary, McpToolPolicy, McpTransport, MessageEnvelope, MessageType,
+    OutboxItem, OutboxStatus, Principal, PrincipalKind, PrincipalStatus, RelayConfigSummary,
+    RelayConnectionState, SaveAgentConfigInput, SaveRelayConfigInput, SendMessageInput,
+    SendMessageOutput, SyncCursor, SyncEvent, SyncEventKind, SyncStatusSnapshot, WorkbenchSnapshot,
 };
+
+pub const DEFAULT_RELAY_URL: &str = "http://127.0.0.1:8787";
+pub const DEFAULT_RELAY_TOKEN_REF: &str = "zenvio:keyring:relay:workspace_token";
+pub const WORKSPACE_SYNC_SCOPE: &str = "workspace:ws_zenvio";
+
+#[derive(Debug, Clone)]
+pub enum AppliedSyncEvent {
+    Conversation(Conversation),
+    Message(MessageEnvelope),
+    Other,
+}
 
 use crate::secrets::SecretStore;
 
@@ -162,6 +174,14 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS relay_configs (
+  id TEXT PRIMARY KEY,
+  server_url TEXT NOT NULL,
+  token_ref TEXT NOT NULL,
+  auto_connect INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
 "#;
 
 pub struct Database {
@@ -209,6 +229,26 @@ impl Database {
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
                 params![Utc::now().to_rfc3339()],
+            )?;
+        }
+
+        let applied_v2: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 2",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if applied_v2.is_none() {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT OR IGNORE INTO relay_configs (id, server_url, token_ref, auto_connect, updated_at)
+                 VALUES ('default', ?1, ?2, 0, ?3)",
+                params![DEFAULT_RELAY_URL, DEFAULT_RELAY_TOKEN_REF, &now],
+            )?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![&now],
             )?;
         }
         Ok(())
@@ -476,10 +516,10 @@ impl Database {
             params![t0],
         )?;
 
-        // Seed sync cursor
+        // Seed sync cursor starting at 0 for real relay catch-up sync
         tx.execute(
-            "INSERT INTO sync_cursors (scope, last_seq, updated_at) VALUES ('workspace:ws_zenvio', 6, ?1)",
-            params![t4],
+            "INSERT OR IGNORE INTO sync_cursors (scope, last_seq, updated_at) VALUES (?1, 0, ?2)",
+            params![WORKSPACE_SYNC_SCOPE, t4],
         )?;
 
         tx.commit()?;
@@ -489,6 +529,7 @@ impl Database {
     pub fn load_workbench_snapshot(
         &self,
         secret_store: &dyn SecretStore,
+        sync_status: Option<SyncStatusSnapshot>,
     ) -> DbResult<WorkbenchSnapshot> {
         let principals = self.list_principals()?;
         let current_human = principals
@@ -517,8 +558,17 @@ impl Database {
         let delegation_rules = self.list_delegation_rules()?;
         let agent_config = self.get_default_agent_config(&personal_agent.id, secret_store)?;
         let mcp_servers = self.list_mcp_servers()?;
-        let sync_cursor = self.get_sync_cursor("workspace:ws_zenvio")?;
+        let sync_cursor = self.get_sync_cursor(WORKSPACE_SYNC_SCOPE)?;
         let outbox_pending_count = self.count_pending_outbox()?;
+        let relay_config = self.get_relay_config(secret_store)?;
+        let sync_status = sync_status.unwrap_or_else(|| SyncStatusSnapshot {
+            state: RelayConnectionState::Offline,
+            server_url: relay_config.server_url.clone(),
+            last_seq: sync_cursor.last_seq,
+            outbox_pending_count,
+            last_synced_at: None,
+            last_error: None,
+        });
 
         let active_tasks = vec![
             A2aTask {
@@ -556,8 +606,449 @@ impl Database {
             mcp_servers,
             sync_cursor,
             outbox_pending_count,
+            relay_config,
+            sync_status,
             active_tasks,
         })
+    }
+
+    pub fn get_relay_config(&self, secret_store: &dyn SecretStore) -> DbResult<RelayConfigSummary> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                "SELECT server_url, token_ref, auto_connect, updated_at FROM relay_configs WHERE id = 'default'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (server_url, token_ref, auto_connect, updated_at) = row.unwrap_or_else(|| {
+            (
+                DEFAULT_RELAY_URL.to_string(),
+                DEFAULT_RELAY_TOKEN_REF.to_string(),
+                false,
+                Utc::now().to_rfc3339(),
+            )
+        });
+        let has_token = secret_store.has_secret(&token_ref).unwrap_or(false);
+        Ok(RelayConfigSummary {
+            server_url,
+            token_ref,
+            has_token,
+            auto_connect,
+            updated_at,
+        })
+    }
+
+    pub fn save_relay_config(
+        &self,
+        input: SaveRelayConfigInput,
+        secret_store: &dyn SecretStore,
+    ) -> DbResult<RelayConfigSummary> {
+        let server_url = input.server_url.trim().trim_end_matches('/').to_string();
+        if server_url.is_empty()
+            || (!server_url.starts_with("http://") && !server_url.starts_with("https://"))
+        {
+            return Err(DbError::InvalidInput(
+                "serverUrl must start with http:// or https://".to_string(),
+            ));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+            conn.execute(
+                "INSERT INTO relay_configs (id, server_url, token_ref, auto_connect, updated_at)
+                 VALUES ('default', ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET server_url = excluded.server_url, auto_connect = excluded.auto_connect, updated_at = excluded.updated_at",
+                params![
+                    &server_url,
+                    DEFAULT_RELAY_TOKEN_REF,
+                    if input.auto_connect { 1 } else { 0 },
+                    &now
+                ],
+            )?;
+        }
+        self.get_relay_config(secret_store)
+    }
+
+    pub fn create_local_conversation(
+        &self,
+        input: CreateConversationInput,
+    ) -> DbResult<(Conversation, OutboxItem)> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(DbError::InvalidInput(
+                "conversation title cannot be empty".to_string(),
+            ));
+        }
+
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let now = Utc::now().to_rfc3339();
+        let conv_id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("conv_{}", Uuid::now_v7()));
+        let kind_str = match input.kind {
+            ConversationKind::AgentDm => "agent_dm",
+            ConversationKind::Group => "group",
+            ConversationKind::HumanDm => "human_dm",
+        };
+
+        tx.execute(
+            "INSERT INTO conversations (id, kind, title, created_by, last_message_id, last_activity_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)",
+            params![&conv_id, kind_str, &title, &input.created_by, &now],
+        )?;
+
+        let mut dedup_members = Vec::new();
+        if !input.created_by.trim().is_empty() {
+            dedup_members.push(input.created_by.clone());
+        }
+        for member_id in input.member_ids {
+            if !member_id.trim().is_empty() && !dedup_members.contains(&member_id) {
+                dedup_members.push(member_id);
+            }
+        }
+
+        for member_id in &dedup_members {
+            let role = if member_id == &input.created_by {
+                "owner"
+            } else {
+                let kind: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM principals WHERE id = ?1",
+                        params![member_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if kind.as_deref() == Some("personal_agent") {
+                    "agent"
+                } else {
+                    "member"
+                }
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO conversation_members (conversation_id, principal_id, role, joined_at, muted)
+                 VALUES (?1, ?2, ?3, ?4, 0)",
+                params![&conv_id, member_id, role, &now],
+            )?;
+        }
+
+        let conversation = Conversation {
+            id: conv_id.clone(),
+            kind: input.kind.clone(),
+            title: title.clone(),
+            created_by: input.created_by.clone(),
+            last_message_id: None,
+            last_activity_at: now.clone(),
+            created_at: now.clone(),
+            member_ids: dedup_members.clone(),
+        };
+
+        let outbox_id = format!("out_{}", Uuid::now_v7());
+        let client_op_id = format!("cconv_{}", Uuid::now_v7());
+        let outbox_payload = json!({
+            "kind": "conversation",
+            "conversation": {
+                "id": conv_id,
+                "kind": input.kind,
+                "title": title,
+                "createdBy": input.created_by,
+                "memberIds": dedup_members,
+            }
+        });
+
+        tx.execute(
+            "INSERT INTO outbox (id, client_msg_id, conversation_id, payload_json, status, retry_count, next_retry_at, last_error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'queued', 0, NULL, NULL, ?5, ?5)",
+            params![
+                &outbox_id,
+                &client_op_id,
+                &conversation.id,
+                outbox_payload.to_string(),
+                &now
+            ],
+        )?;
+
+        tx.commit()?;
+
+        let outbox_item = OutboxItem {
+            id: outbox_id,
+            client_msg_id: client_op_id,
+            conversation_id: conversation.id.clone(),
+            payload: outbox_payload,
+            status: OutboxStatus::Queued,
+            retry_count: 0,
+            next_retry_at: None,
+            last_error: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        Ok((conversation, outbox_item))
+    }
+
+    pub fn list_pending_outbox(&self) -> DbResult<Vec<OutboxItem>> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, client_msg_id, conversation_id, payload_json, status, retry_count, next_retry_at, last_error, created_at, updated_at
+             FROM outbox WHERE status IN ('queued', 'failed')
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (
+                id,
+                client_msg_id,
+                conversation_id,
+                payload_raw,
+                status_str,
+                retry_count,
+                next_retry_at,
+                last_error,
+                created_at,
+                updated_at,
+            ) = item?;
+            out.push(OutboxItem {
+                id,
+                client_msg_id,
+                conversation_id,
+                payload: serde_json::from_str(&payload_raw)?,
+                status: match status_str.as_str() {
+                    "in_flight" => OutboxStatus::InFlight,
+                    "acked" => OutboxStatus::Acked,
+                    "failed" => OutboxStatus::Failed,
+                    _ => OutboxStatus::Queued,
+                },
+                retry_count,
+                next_retry_at,
+                last_error,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn mark_outbox_acked(
+        &self,
+        outbox_id: &str,
+        client_msg_id: &str,
+        server_seq: Option<i64>,
+    ) -> DbResult<()> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE outbox SET status = 'acked', last_error = NULL, updated_at = ?1 WHERE id = ?2",
+            params![&now, outbox_id],
+        )?;
+        if let Some(seq) = server_seq {
+            tx.execute(
+                "UPDATE messages SET server_seq = ?1, delivery_state = 'sent' WHERE client_msg_id = ?2",
+                params![seq, client_msg_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_outbox_failed(&self, outbox_id: &str, err_msg: &str) -> DbResult<()> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE outbox SET status = 'failed', retry_count = retry_count + 1, last_error = ?1, updated_at = ?2 WHERE id = ?3",
+            params![err_msg, &now, outbox_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn advance_sync_cursor(&self, scope: &str, seq: i64) -> DbResult<()> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO sync_cursors (scope, last_seq, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(scope) DO UPDATE SET last_seq = MAX(sync_cursors.last_seq, excluded.last_seq), updated_at = excluded.updated_at",
+            params![scope, seq, &now],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_remote_sync_event(&self, event: &SyncEvent) -> DbResult<AppliedSyncEvent> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+
+        let applied = match event.event_type {
+            SyncEventKind::ConversationCreated | SyncEventKind::ConversationUpdated => {
+                let conv: Conversation = serde_json::from_value(event.payload.clone())?;
+                let kind_str = match conv.kind {
+                    ConversationKind::AgentDm => "agent_dm",
+                    ConversationKind::Group => "group",
+                    ConversationKind::HumanDm => "human_dm",
+                };
+
+                // Ensure creator principal exists to satisfy FK
+                tx.execute(
+                    "INSERT OR IGNORE INTO principals (id, kind, owner_human_id, display_name, handle, avatar_url, workspace_id, status, created_at, updated_at)
+                     VALUES (?1, 'human', NULL, ?1, ?2, NULL, 'ws_zenvio', 'online', ?3, ?3)",
+                    params![&conv.created_by, format!("@{}", conv.created_by), &now],
+                )?;
+
+                tx.execute(
+                    "INSERT INTO conversations (id, kind, title, created_by, last_message_id, last_activity_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET title = excluded.title, last_activity_at = MAX(conversations.last_activity_at, excluded.last_activity_at)",
+                    params![
+                        &conv.id,
+                        kind_str,
+                        &conv.title,
+                        &conv.created_by,
+                        &conv.last_message_id,
+                        &conv.last_activity_at,
+                        &conv.created_at
+                    ],
+                )?;
+
+                for member_id in &conv.member_ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO principals (id, kind, owner_human_id, display_name, handle, avatar_url, workspace_id, status, created_at, updated_at)
+                         VALUES (?1, 'human', NULL, ?1, ?2, NULL, 'ws_zenvio', 'online', ?3, ?3)",
+                        params![member_id, format!("@{member_id}"), &now],
+                    )?;
+                    let role = if member_id == &conv.created_by {
+                        "owner"
+                    } else if member_id.starts_with("agent_") {
+                        "agent"
+                    } else {
+                        "member"
+                    };
+                    tx.execute(
+                        "INSERT OR IGNORE INTO conversation_members (conversation_id, principal_id, role, joined_at, muted)
+                         VALUES (?1, ?2, ?3, ?4, 0)",
+                        params![&conv.id, member_id, role, &conv.created_at],
+                    )?;
+                }
+                AppliedSyncEvent::Conversation(conv)
+            }
+            SyncEventKind::MessageCreated => {
+                let raw_msg = event
+                    .payload
+                    .get("message")
+                    .cloned()
+                    .unwrap_or_else(|| event.payload.clone());
+                let mut msg: MessageEnvelope = serde_json::from_value(raw_msg)?;
+                msg.server_seq = Some(event.seq);
+                msg.delivery_state = DeliveryState::Delivered;
+
+                // Ensure sender principal and conversation exist to satisfy FKs
+                tx.execute(
+                    "INSERT OR IGNORE INTO principals (id, kind, owner_human_id, display_name, handle, avatar_url, workspace_id, status, created_at, updated_at)
+                     VALUES (?1, 'human', NULL, ?1, ?2, NULL, 'ws_zenvio', 'online', ?3, ?3)",
+                    params![
+                        &msg.sender_principal_id,
+                        format!("@{}", msg.sender_principal_id),
+                        &now
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO conversations (id, kind, title, created_by, last_message_id, last_activity_at, created_at)
+                     VALUES (?1, 'group', ?1, ?2, NULL, ?3, ?3)",
+                    params![&msg.conversation_id, &msg.sender_principal_id, &msg.created_at],
+                )?;
+
+                let existing_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM messages WHERE client_msg_id = ?1",
+                        params![&msg.client_msg_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+
+                let effective_msg_id = if let Some(local_id) = existing_id {
+                    tx.execute(
+                        "UPDATE messages SET server_seq = ?1, delivery_state = 'delivered' WHERE id = ?2",
+                        params![event.seq, &local_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE outbox SET status = 'acked', last_error = NULL, updated_at = ?1 WHERE client_msg_id = ?2",
+                        params![&now, &msg.client_msg_id],
+                    )?;
+                    msg.id = local_id.clone();
+                    local_id
+                } else {
+                    let msg_type_str = match msg.msg_type {
+                        MessageType::Markdown => "markdown",
+                        MessageType::ApprovalCard => "approval_card",
+                        MessageType::A2aTask => "a2a_task",
+                        MessageType::System => "system",
+                        MessageType::Text => "text",
+                    };
+                    tx.execute(
+                        "INSERT INTO messages (id, client_msg_id, conversation_id, sender_principal_id, on_behalf_of_human_id, reply_to_message_id, msg_type, content_json, server_seq, delivery_state, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'delivered', ?10)",
+                        params![
+                            &msg.id,
+                            &msg.client_msg_id,
+                            &msg.conversation_id,
+                            &msg.sender_principal_id,
+                            &msg.on_behalf_of_human_id,
+                            &msg.reply_to_message_id,
+                            msg_type_str,
+                            msg.content.to_string(),
+                            event.seq,
+                            &msg.created_at
+                        ],
+                    )?;
+                    msg.id.clone()
+                };
+
+                tx.execute(
+                    "UPDATE conversations SET last_message_id = ?1, last_activity_at = MAX(last_activity_at, ?2) WHERE id = ?3",
+                    params![&effective_msg_id, &msg.created_at, &msg.conversation_id],
+                )?;
+
+                AppliedSyncEvent::Message(msg)
+            }
+            _ => AppliedSyncEvent::Other,
+        };
+
+        tx.execute(
+            "INSERT INTO sync_cursors (scope, last_seq, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(scope) DO UPDATE SET last_seq = MAX(sync_cursors.last_seq, excluded.last_seq), updated_at = excluded.updated_at",
+            params![WORKSPACE_SYNC_SCOPE, event.seq, &now],
+        )?;
+
+        tx.commit()?;
+        Ok(applied)
     }
 
     pub fn list_principals(&self) -> DbResult<Vec<Principal>> {
@@ -1063,7 +1554,7 @@ impl Database {
     pub fn count_pending_outbox(&self) -> DbResult<i64> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM outbox WHERE status IN ('queued', 'in_flight')",
+            "SELECT COUNT(*) FROM outbox WHERE status IN ('queued', 'in_flight', 'failed')",
             [],
             |row| row.get(0),
         )?;
@@ -1496,14 +1987,17 @@ mod tests {
         // Calling seed twice is idempotent
         db.seed_if_empty().expect("idempotent seed");
 
-        let snapshot = db.load_workbench_snapshot(&secrets).expect("load snapshot");
+        let snapshot = db
+            .load_workbench_snapshot(&secrets, None)
+            .expect("load snapshot");
         assert_eq!(snapshot.current_human.id, "human_lin");
         assert_eq!(snapshot.personal_agent.id, "agent_lin");
         assert_eq!(snapshot.conversations.len(), 3);
         assert_eq!(snapshot.approvals.len(), 2);
         assert_eq!(snapshot.mcp_servers.len(), 2);
         assert_eq!(snapshot.delegation_rules.len(), 1);
-        assert_eq!(snapshot.sync_cursor.last_seq, 6);
+        assert_eq!(snapshot.sync_cursor.last_seq, 0);
+        assert!(!snapshot.relay_config.has_token);
         let cfg = snapshot.agent_config.as_ref().expect("agent config");
         assert_eq!(cfg.api_key_ref, "zenvio:keyring:llm:default");
         assert!(!cfg.has_api_key);

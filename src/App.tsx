@@ -3,42 +3,72 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { type ActiveStreamState, CenterStream } from "@/components/workbench/CenterStream";
 import { LeftSidebar } from "@/components/workbench/LeftSidebar";
 import { ModelSettingsDialog } from "@/components/workbench/ModelSettingsDialog";
+import { NewConversationDialog } from "@/components/workbench/NewConversationDialog";
 import { RightPanel } from "@/components/workbench/RightPanel";
 import type {
   AgentStreamEvent,
   ApprovalDecisionInput,
   ApprovalRequest,
+  Conversation,
+  CreateConversationInput,
   DeleteApiKeyInput,
   MessageEnvelope,
   Principal,
   SaveAgentConfigInput,
+  SaveRelayConfigInput,
   SetApiKeyInput,
+  SetRelayTokenInput,
+  SyncStatusSnapshot,
   WorkbenchSnapshot,
 } from "@/lib/protocol";
 import {
   bootstrapWorkbench,
   cancelAgentChat,
+  connectSync,
+  createConversation,
   decideApproval,
   deleteAgentApiKey,
+  deleteRelayToken,
+  disconnectSync,
   saveAgentConfig,
+  saveRelayConfig,
   sendAgentChat,
   sendMessage,
   setAgentApiKey,
+  setRelayToken,
   subscribeWorkbenchEvents,
+  triggerSync,
 } from "@/lib/tauri";
 
-function appendUniqueMessage(
+function upsertMessage(
   map: Record<string, MessageEnvelope[]>,
   incoming: MessageEnvelope,
 ): Record<string, MessageEnvelope[]> {
   const existing = map[incoming.conversationId] ?? [];
-  if (existing.some((m) => m.id === incoming.id)) {
-    return map;
+  const idx = existing.findIndex(
+    (m) => m.id === incoming.id || m.clientMsgId === incoming.clientMsgId,
+  );
+  if (idx !== -1) {
+    const next = [...existing];
+    next[idx] = incoming;
+    return { ...map, [incoming.conversationId]: next };
   }
   return {
     ...map,
     [incoming.conversationId]: [...existing, incoming],
   };
+}
+
+function upsertConversation(list: Conversation[], incoming: Conversation): Conversation[] {
+  const idx = list.findIndex((c) => c.id === incoming.id);
+  if (idx !== -1) {
+    const next = [...list];
+    next[idx] = incoming;
+    return next;
+  }
+  const pinned = list.filter((c) => c.kind === "agent_dm");
+  const rest = list.filter((c) => c.kind !== "agent_dm");
+  return [...pinned, incoming, ...rest];
 }
 
 function upsertApproval(list: ApprovalRequest[], updated: ApprovalRequest): ApprovalRequest[] {
@@ -55,7 +85,8 @@ export function App() {
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshot | null>(null);
   const [activeConversationId, setActiveConversationId] = useState<string>("");
   const [activeStream, setActiveStream] = useState<ActiveStreamState | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"model" | "relay" | null>(null);
+  const [newConvOpen, setNewConvOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleAgentStreamEvent = useCallback((event: AgentStreamEvent) => {
@@ -87,10 +118,7 @@ export function App() {
             if (!prev) return prev;
             return {
               ...prev,
-              messagesByConversation: appendUniqueMessage(
-                prev.messagesByConversation,
-                completedMessage,
-              ),
+              messagesByConversation: upsertMessage(prev.messagesByConversation, completedMessage),
             };
           });
         }
@@ -107,6 +135,21 @@ export function App() {
         });
         break;
     }
+  }, []);
+
+  const applySyncStatus = useCallback((status: SyncStatusSnapshot) => {
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        syncStatus: status,
+        outboxPendingCount: status.outboxPendingCount,
+        syncCursor: {
+          ...prev.syncCursor,
+          lastSeq: Math.max(prev.syncCursor.lastSeq, status.lastSeq),
+        },
+      };
+    });
   }, []);
 
   useEffect(() => {
@@ -126,7 +169,16 @@ export function App() {
               if (!prev) return prev;
               return {
                 ...prev,
-                messagesByConversation: appendUniqueMessage(prev.messagesByConversation, message),
+                messagesByConversation: upsertMessage(prev.messagesByConversation, message),
+              };
+            });
+          },
+          onConversationUpdated: (conversation) => {
+            setSnapshot((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                conversations: upsertConversation(prev.conversations, conversation),
               };
             });
           },
@@ -140,6 +192,7 @@ export function App() {
             });
           },
           onAgentStream: handleAgentStreamEvent,
+          onSyncStatus: applySyncStatus,
         });
       } catch (err) {
         if (!active) return;
@@ -151,7 +204,7 @@ export function App() {
       active = false;
       unlisten?.();
     };
-  }, [handleAgentStreamEvent]);
+  }, [handleAgentStreamEvent, applySyncStatus]);
 
   const principalsById = useMemo(() => {
     if (!snapshot) return {};
@@ -189,10 +242,7 @@ export function App() {
           return {
             ...prev,
             outboxPendingCount: prev.outboxPendingCount + 1,
-            messagesByConversation: appendUniqueMessage(
-              prev.messagesByConversation,
-              started.userMessage,
-            ),
+            messagesByConversation: upsertMessage(prev.messagesByConversation, started.userMessage),
           };
         });
         return;
@@ -210,12 +260,28 @@ export function App() {
         return {
           ...prev,
           outboxPendingCount: prev.outboxPendingCount + 1,
-          messagesByConversation: appendUniqueMessage(prev.messagesByConversation, output.message),
+          messagesByConversation: upsertMessage(prev.messagesByConversation, output.message),
         };
       });
     },
     [snapshot, activeConversation],
   );
+
+  const handleCreateConversation = useCallback(async (input: CreateConversationInput) => {
+    const conv = await createConversation(input);
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        conversations: upsertConversation(prev.conversations, conv),
+        messagesByConversation: {
+          ...prev.messagesByConversation,
+          [conv.id]: prev.messagesByConversation[conv.id] ?? [],
+        },
+      };
+    });
+    setActiveConversationId(conv.id);
+  }, []);
 
   const handleCancelStream = useCallback(async (turnId: string) => {
     await cancelAgentChat(turnId);
@@ -236,12 +302,52 @@ export function App() {
     setSnapshot((prev) => (prev ? { ...prev, agentConfig: updated } : prev));
   }, []);
 
+  const handleSaveRelayConfig = useCallback(async (input: SaveRelayConfigInput) => {
+    const updated = await saveRelayConfig(input);
+    setSnapshot((prev) => (prev ? { ...prev, relayConfig: updated } : prev));
+  }, []);
+
+  const handleSetRelayToken = useCallback(async (input: SetRelayTokenInput) => {
+    const updated = await setRelayToken(input);
+    setSnapshot((prev) => (prev ? { ...prev, relayConfig: updated } : prev));
+  }, []);
+
+  const handleDeleteRelayToken = useCallback(async () => {
+    const updated = await deleteRelayToken();
+    setSnapshot((prev) => (prev ? { ...prev, relayConfig: updated } : prev));
+  }, []);
+
+  const handleConnectSync = useCallback(async () => {
+    const status = await connectSync();
+    applySyncStatus(status);
+  }, [applySyncStatus]);
+
+  const handleDisconnectSync = useCallback(async () => {
+    const status = await disconnectSync();
+    applySyncStatus(status);
+  }, [applySyncStatus]);
+
+  const handleTriggerSync = useCallback(async () => {
+    const status = await triggerSync();
+    applySyncStatus(status);
+    // Refresh snapshot messages in non-Tauri mode so deliveryState reflects synced status
+    const fresh = await bootstrapWorkbench();
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...fresh,
+            syncStatus: status,
+          }
+        : fresh,
+    );
+  }, [applySyncStatus]);
+
   const handleDecideApproval = useCallback(async (input: ApprovalDecisionInput) => {
     const output = await decideApproval(input);
     setSnapshot((prev) => {
       if (!prev) return prev;
       const nextMessages = output.emittedMessage
-        ? appendUniqueMessage(prev.messagesByConversation, output.emittedMessage)
+        ? upsertMessage(prev.messagesByConversation, output.emittedMessage)
         : prev.messagesByConversation;
       const nextRules = output.createdRule
         ? [output.createdRule, ...prev.delegationRules]
@@ -285,9 +391,11 @@ export function App() {
           messagesByConversation={snapshot.messagesByConversation}
           principals={snapshot.principals}
           approvals={snapshot.approvals}
+          syncStatus={snapshot.syncStatus}
           activeConversationId={activeConversationId}
           onSelectConversation={setActiveConversationId}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenNewConversation={() => setNewConvOpen(true)}
+          onOpenSettings={(tab = "model") => setSettingsTab(tab)}
         />
         <CenterStream
           conversation={activeConversation}
@@ -298,12 +406,13 @@ export function App() {
           personalAgent={snapshot.personalAgent}
           hasApiKey={Boolean(snapshot.agentConfig?.hasApiKey)}
           syncCursor={snapshot.syncCursor}
+          syncStatus={snapshot.syncStatus}
           outboxPendingCount={snapshot.outboxPendingCount}
           activeStream={activeStream}
           onSendMessage={handleSendMessage}
           onCancelStream={handleCancelStream}
           onDismissStreamError={() => setActiveStream(null)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={(tab = "model") => setSettingsTab(tab)}
           onDecideApproval={handleDecideApproval}
         />
         <RightPanel
@@ -314,20 +423,40 @@ export function App() {
           mcpServers={snapshot.mcpServers}
           activeTasks={snapshot.activeTasks}
           onDecideApproval={handleDecideApproval}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => setSettingsTab("model")}
         />
       </div>
 
-      {settingsOpen && (
+      {settingsTab && (
         <ModelSettingsDialog
-          key={snapshot.agentConfig?.updatedAt ?? "default"}
+          key={`${settingsTab}-${snapshot.agentConfig?.updatedAt ?? "m"}-${snapshot.relayConfig.updatedAt}`}
           open
+          initialTab={settingsTab}
           config={snapshot.agentConfig}
+          relayConfig={snapshot.relayConfig}
+          syncStatus={snapshot.syncStatus}
           principalId={snapshot.personalAgent.id}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => setSettingsTab(null)}
           onSaveConfig={handleSaveConfig}
           onSetApiKey={handleSetApiKey}
           onDeleteApiKey={handleDeleteApiKey}
+          onSaveRelayConfig={handleSaveRelayConfig}
+          onSetRelayToken={handleSetRelayToken}
+          onDeleteRelayToken={handleDeleteRelayToken}
+          onConnectSync={handleConnectSync}
+          onDisconnectSync={handleDisconnectSync}
+          onTriggerSync={handleTriggerSync}
+        />
+      )}
+
+      {newConvOpen && (
+        <NewConversationDialog
+          open
+          currentHuman={snapshot.currentHuman}
+          personalAgent={snapshot.personalAgent}
+          principals={snapshot.principals}
+          onClose={() => setNewConvOpen(false)}
+          onCreate={handleCreateConversation}
         />
       )}
     </>

@@ -1,10 +1,17 @@
-import { Bot, MessageSquare, Search, Settings, Sparkles, User, Users } from "lucide-react";
+import { Bot, MessageSquare, Plus, Search, Settings, Sparkles, User, Users } from "lucide-react";
 import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
-import type { ApprovalRequest, Conversation, MessageEnvelope, Principal } from "@/lib/protocol";
+import type {
+  ApprovalRequest,
+  Conversation,
+  MessageEnvelope,
+  Principal,
+  SyncStatusSnapshot,
+} from "@/lib/protocol";
 import { cn } from "@/lib/utils";
 
 interface LeftSidebarProps {
@@ -15,9 +22,11 @@ interface LeftSidebarProps {
   messagesByConversation: Record<string, MessageEnvelope[]>;
   principals: Principal[];
   approvals: ApprovalRequest[];
+  syncStatus: SyncStatusSnapshot;
   activeConversationId: string;
   onSelectConversation: (conversationId: string) => void;
-  onOpenSettings: () => void;
+  onOpenNewConversation: () => void;
+  onOpenSettings: (tab?: "model" | "relay") => void;
 }
 
 function getLastPreview(messages: MessageEnvelope[] | undefined): string {
@@ -35,8 +44,10 @@ export function LeftSidebar({
   messagesByConversation,
   principals,
   approvals,
+  syncStatus,
   activeConversationId,
   onSelectConversation,
+  onOpenNewConversation,
   onOpenSettings,
 }: LeftSidebarProps) {
   const [navTab, setNavTab] = useState<"conversations" | "directory">("conversations");
@@ -65,10 +76,10 @@ export function LeftSidebar({
   return (
     <aside className="flex h-full flex-col border-r border-border bg-card/70">
       {/* Workspace Header */}
-      <div className="flex items-center justify-between px-4 py-3.5">
+      <div className="flex items-center justify-between gap-2 px-4 py-3.5">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <div className="flex size-7 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-semibold">
+            <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-semibold">
               静
             </div>
             <div className="min-w-0">
@@ -81,6 +92,16 @@ export function LeftSidebar({
             </div>
           </div>
         </div>
+        <Button
+          type="button"
+          size="icon"
+          variant="outline"
+          onClick={onOpenNewConversation}
+          title="新建单聊或群组"
+          aria-label="新建单聊或群组"
+        >
+          <Plus />
+        </Button>
       </div>
 
       {/* Navigation Switcher */}
@@ -255,17 +276,40 @@ export function LeftSidebar({
       {/* Footer status */}
       <Separator />
       <div className="flex items-center justify-between px-3.5 py-2.5 text-[11px] text-muted-foreground">
-        <span className="flex items-center gap-1.5">
-          <span className="size-1.5 rounded-full bg-emerald-500" />
-          Local-First SQLite
-        </span>
         <button
           type="button"
-          onClick={onOpenSettings}
+          onClick={() => onOpenSettings("relay")}
+          className="flex items-center gap-1.5 rounded-md px-1 py-0.5 transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
+        >
+          <span
+            className={cn(
+              "size-1.5 rounded-full",
+              syncStatus.state === "connected"
+                ? "bg-emerald-500"
+                : syncStatus.state === "reconnecting" || syncStatus.state === "connecting"
+                  ? "bg-amber-400 animate-pulse"
+                  : syncStatus.state === "auth_failed"
+                    ? "bg-rose-500"
+                    : "bg-slate-400",
+            )}
+          />
+          <span>
+            {syncStatus.state === "connected"
+              ? "已连接"
+              : syncStatus.state === "reconnecting" || syncStatus.state === "connecting"
+                ? "重连中"
+                : syncStatus.state === "auth_failed"
+                  ? "认证失败"
+                  : "离线本地"}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenSettings("model")}
           className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-foreground/80 transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
         >
           <Settings className="size-3" />
-          模型设置
+          设置
         </button>
       </div>
     </aside>

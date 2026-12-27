@@ -4,32 +4,51 @@ use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 use zenvio_protocol::{
     AgentChatInput, AgentChatStartOutput, AgentConfigSummary, ApprovalDecisionInput,
-    ApprovalDecisionOutput, ApprovalRequest, Conversation, DeleteApiKeyInput, MessageEnvelope,
-    Principal, SaveAgentConfigInput, SendMessageInput, SendMessageOutput, SetApiKeyInput,
-    WorkbenchSnapshot,
+    ApprovalDecisionOutput, ApprovalRequest, Conversation, CreateConversationInput,
+    DeleteApiKeyInput, MessageEnvelope, Principal, RelayConfigSummary, SaveAgentConfigInput,
+    SaveRelayConfigInput, SendMessageInput, SendMessageOutput, SetApiKeyInput, SetRelayTokenInput,
+    SyncStatusSnapshot, WorkbenchSnapshot,
 };
 
 use crate::agent::runtime::{execute_personal_agent_turn, AgentTurnManager};
 use crate::db::Database;
 use crate::secrets::SecretStore;
+use crate::sync::SyncEngine;
 
 pub struct AppServices {
     pub db: Arc<Database>,
     pub secrets: Arc<dyn SecretStore>,
     pub turns: Arc<AgentTurnManager>,
+    pub sync: Arc<SyncEngine>,
 }
 
 #[tauri::command]
 pub fn workbench_bootstrap(services: State<'_, AppServices>) -> Result<WorkbenchSnapshot, String> {
+    let status = services.sync.current_status();
     services
         .db
-        .load_workbench_snapshot(services.secrets.as_ref())
+        .load_workbench_snapshot(services.secrets.as_ref(), Some(status))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn conversation_list(services: State<'_, AppServices>) -> Result<Vec<Conversation>, String> {
     services.db.list_conversations().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn conversation_create(
+    app: AppHandle,
+    services: State<'_, AppServices>,
+    input: CreateConversationInput,
+) -> Result<Conversation, String> {
+    let (conv, _outbox) = services
+        .db
+        .create_local_conversation(input)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("zenvio://conversation/updated", &conv);
+    services.sync.notify_outbox_ready();
+    Ok(conv)
 }
 
 #[tauri::command]
@@ -64,6 +83,7 @@ pub fn message_send(
         .send_local_message(input)
         .map_err(|e| e.to_string())?;
     let _ = app.emit("zenvio://message/received", &output.message);
+    services.sync.notify_outbox_ready();
     Ok(output)
 }
 
@@ -80,6 +100,7 @@ pub fn approval_decide(
     let _ = app.emit("zenvio://approval/updated", &output.approval);
     if let Some(ref msg) = output.emitted_message {
         let _ = app.emit("zenvio://message/received", msg);
+        services.sync.notify_outbox_ready();
     }
     Ok(output)
 }
@@ -209,4 +230,78 @@ pub fn agent_chat_send(
 #[tauri::command]
 pub fn agent_chat_cancel(services: State<'_, AppServices>, turn_id: String) -> bool {
     services.turns.cancel(&turn_id)
+}
+
+#[tauri::command]
+pub fn relay_config_get(services: State<'_, AppServices>) -> Result<RelayConfigSummary, String> {
+    services
+        .db
+        .get_relay_config(services.secrets.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn relay_config_save(
+    services: State<'_, AppServices>,
+    input: SaveRelayConfigInput,
+) -> Result<RelayConfigSummary, String> {
+    services
+        .db
+        .save_relay_config(input, services.secrets.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn relay_token_set(
+    services: State<'_, AppServices>,
+    input: SetRelayTokenInput,
+) -> Result<RelayConfigSummary, String> {
+    let cfg = services
+        .db
+        .get_relay_config(services.secrets.as_ref())
+        .map_err(|e| e.to_string())?;
+    services
+        .secrets
+        .set_secret(&cfg.token_ref, &input.token)
+        .map_err(|e| e.to_string())?;
+    services
+        .db
+        .get_relay_config(services.secrets.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn relay_token_delete(services: State<'_, AppServices>) -> Result<RelayConfigSummary, String> {
+    let cfg = services
+        .db
+        .get_relay_config(services.secrets.as_ref())
+        .map_err(|e| e.to_string())?;
+    services
+        .secrets
+        .delete_secret(&cfg.token_ref)
+        .map_err(|e| e.to_string())?;
+    services
+        .db
+        .get_relay_config(services.secrets.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn sync_status_get(services: State<'_, AppServices>) -> SyncStatusSnapshot {
+    services.sync.current_status()
+}
+
+#[tauri::command]
+pub fn sync_connect(services: State<'_, AppServices>) -> Result<SyncStatusSnapshot, String> {
+    services.sync.connect().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn sync_disconnect(services: State<'_, AppServices>) -> SyncStatusSnapshot {
+    services.sync.disconnect()
+}
+
+#[tauri::command]
+pub async fn sync_trigger(services: State<'_, AppServices>) -> Result<SyncStatusSnapshot, String> {
+    services.sync.sync_once().await.map_err(|e| e.to_string())
 }

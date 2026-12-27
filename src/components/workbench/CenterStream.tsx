@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   Bot,
+  CheckCheck,
   Clock,
   Database,
   KeyRound,
@@ -10,6 +11,8 @@ import {
   Square,
   User,
   Users,
+  Wifi,
+  WifiOff,
 } from "lucide-react";
 import { type KeyboardEvent, useState } from "react";
 
@@ -24,6 +27,7 @@ import type {
   MessageEnvelope,
   Principal,
   SyncCursor,
+  SyncStatusSnapshot,
 } from "@/lib/protocol";
 import { cn } from "@/lib/utils";
 import { ApprovalCard } from "./ApprovalCard";
@@ -46,12 +50,13 @@ interface CenterStreamProps {
   personalAgent: Principal;
   hasApiKey: boolean;
   syncCursor: SyncCursor;
+  syncStatus: SyncStatusSnapshot;
   outboxPendingCount: number;
   activeStream: ActiveStreamState | null;
   onSendMessage: (text: string) => Promise<void>;
   onCancelStream: (turnId: string) => Promise<void>;
   onDismissStreamError: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: "model" | "relay") => void;
   onDecideApproval: (input: ApprovalDecisionInput) => Promise<void>;
 }
 
@@ -73,6 +78,7 @@ export function CenterStream({
   personalAgent,
   hasApiKey,
   syncCursor,
+  syncStatus,
   outboxPendingCount,
   activeStream,
   onSendMessage,
@@ -150,9 +156,35 @@ export function CenterStream({
         </div>
 
         <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+          <button type="button" onClick={() => onOpenSettings("relay")} className="cursor-pointer">
+            <Badge
+              variant={
+                syncStatus.state === "connected"
+                  ? "approved"
+                  : syncStatus.state === "reconnecting" || syncStatus.state === "connecting"
+                    ? "pending"
+                    : syncStatus.state === "auth_failed"
+                      ? "rejected"
+                      : "secondary"
+              }
+            >
+              {syncStatus.state === "connected" ? (
+                <Wifi className="size-3" />
+              ) : (
+                <WifiOff className="size-3" />
+              )}
+              {syncStatus.state === "connected"
+                ? "已连接"
+                : syncStatus.state === "reconnecting" || syncStatus.state === "connecting"
+                  ? "重连中"
+                  : syncStatus.state === "auth_failed"
+                    ? "认证失败"
+                    : "离线本地"}
+            </Badge>
+          </button>
           <span className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2.5 py-0.5">
             <Database className="size-3 text-slate-500" />
-            seq #{syncCursor.lastSeq}
+            seq #{Math.max(syncCursor.lastSeq, syncStatus.lastSeq)}
           </span>
           {outboxPendingCount > 0 && (
             <Badge variant="pending">Outbox 待同步 {outboxPendingCount}</Badge>
@@ -198,11 +230,18 @@ export function CenterStream({
                     </span>
                   )}
                   <span>{formatTime(msg.createdAt)}</span>
-                  {msg.deliveryState === "local_pending" && (
+                  {msg.deliveryState === "local_pending" ? (
                     <span className="inline-flex items-center gap-0.5 text-amber-700">
                       <Clock className="size-2.5" />
-                      已写入 Outbox
+                      待同步
                     </span>
+                  ) : (
+                    isSelfHuman && (
+                      <span className="inline-flex items-center gap-0.5 text-emerald-700">
+                        <CheckCheck className="size-2.5" />
+                        已同步
+                      </span>
+                    )
                   )}
                 </div>
 
@@ -273,7 +312,12 @@ export function CenterStream({
               {(streamErrorHere.errorCode === "missing_api_key" ||
                 streamErrorHere.errorCode === "invalid_api_key") && (
                 <div className="mt-2.5 pl-6">
-                  <Button type="button" size="sm" variant="outline" onClick={onOpenSettings}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onOpenSettings("model")}
+                  >
                     <KeyRound />
                     前往配置 API Key（OS Keyring）
                   </Button>
@@ -294,7 +338,7 @@ export function CenterStream({
               <span>尚未在系统钥匙串配置 LLM API Key，配置后即可与个人静使流式对话。</span>
               <button
                 type="button"
-                onClick={onOpenSettings}
+                onClick={() => onOpenSettings("model")}
                 className="shrink-0 font-medium underline underline-offset-2 hover:text-amber-950 cursor-pointer"
               >
                 去配置

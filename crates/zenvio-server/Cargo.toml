@@ -9,8 +9,10 @@ description = "Lightweight Rust WebSocket relay and incremental sync backend for
 [dependencies]
 axum.workspace = true
 chrono.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -18,4 +20,6 @@ uuid.workspace = true
 zenvio-protocol.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
 tower.workspace = true

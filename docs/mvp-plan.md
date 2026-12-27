@@ -12,7 +12,7 @@
 | **M0** | 工程初始化与架构定稿                                          | **已完成** | Tauri v2 + Vite+ (`vp`) + React 19 + TS 脚手架、`agent.md`、架构与 MVP 文档                                                |
 | **M1** | Cargo Workspace + SQLite 本地存储 + 三栏 UI 骨架              | **已完成** | 单仓 Cargo Workspace、`zenvio-protocol`、`zenvio-server` 骨架、SQLite 迁移与仓储层、Tailwind CSS v4 + shadcn/ui 三栏工作台 |
 | **M2** | 个人 Agent 对话闭环 + LLM Provider + OS Keyring               | **已完成** | `LlmProvider`（OpenAI-compatible / Anthropic SSE 流式）、OS Keyring `SecretStore`、个人静使流式对话与模型设置弹窗          |
-| **M3** | 轻量中继同步服务 + WebSocket/REST 同步 + 联系人与群组         | 待开始     | `zenvio-server`、WSS 实时收发、REST 增量 `seq` 同步、本地 Outbox 离线重放、私聊与群聊                                      |
+| **M3** | 轻量中继同步服务 + WebSocket/REST 同步 + 联系人与群组         | **已完成** | `zenvio-server`（SQLite + Token 鉴权 + WS 扇出 + REST）、桌面端 `SyncEngine` + Outbox 重放、新建单聊/群聊与同步设置 UI     |
 | **M4** | 多 Agent 协同 + 审批门禁/规则委托 + MCP 工具接入 + 端到端验证 | 待开始     | Approval Gate + 委托规则引擎、双向同步审批卡片、MCP（stdio / HTTP）桥接、A2A 本地协同与 E2E 验收                           |
 
 ---
@@ -74,7 +74,7 @@
 
 ---
 
-### M3：轻量中继同步服务 + WebSocket/REST 同步 + 联系人与群组
+### M3：轻量中继同步服务 + WebSocket/REST 同步 + 联系人与群组（已完成）
 
 - **目标**：实现多用户、多设备之间的实时通信与离线可靠同步，跑通联系人与群组协作。
 - **核心范围**：
@@ -87,10 +87,10 @@
      - 断网/离线发送先写入 `messages` + `outbox`，重连后自动先执行 REST 增量追赶再重放未确认的 `outbox` 条目。
      - 前端展示联系人/Agent 目录、创建私聊与群组、展示消息发送状态与连接同步状态。
 - **关键文件 / Crate**：
-  - `crates/zenvio-server/src/{main.rs,auth.rs,ws.rs,sync.rs,store.rs}`
-  - `crates/zenvio-protocol/src/{sync.rs,ws.rs}`
-  - `src-tauri/src/sync/{client.rs,outbox.rs}`
-  - `src/features/directory/*`、`src/features/conversations/*`
+  - `crates/zenvio-server/src/{main.rs,lib.rs,store.rs}`
+  - `crates/zenvio-protocol/src/{sync.rs,workbench.rs}`
+  - `src-tauri/src/sync/mod.rs`、`src-tauri/src/db/mod.rs`、`src-tauri/src/commands.rs`
+  - `src/components/workbench/{NewConversationDialog.tsx,ModelSettingsDialog.tsx,LeftSidebar.tsx,CenterStream.tsx}`
 - **出口标准与验证命令**：
   - `cargo test --workspace`（覆盖幂等去重、单调 `seq` 增量拉取、断线重连 Outbox 重放集成测试）通过。
   - `npm run check`、`npx vp test --run`、`npm run build` 通过。

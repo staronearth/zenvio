@@ -1,5 +1,9 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::{Conversation, ConversationKind, MessageType, Principal};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,8 +40,10 @@ pub struct SyncCursor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncEventKind {
-    MessageCreated,
+    PrincipalUpserted,
+    ConversationCreated,
     ConversationUpdated,
+    MessageCreated,
     ApprovalUpdated,
     PresenceChanged,
 }
@@ -58,6 +64,103 @@ pub struct SyncPullResponse {
     pub events: Vec<SyncEvent>,
     pub next_seq: i64,
     pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayConnectionState {
+    Offline,
+    Connecting,
+    Connected,
+    Reconnecting,
+    AuthFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayConfigSummary {
+    pub server_url: String,
+    pub token_ref: String,
+    pub has_token: bool,
+    pub auto_connect: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveRelayConfigInput {
+    pub server_url: String,
+    pub auto_connect: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetRelayTokenInput {
+    pub token: String,
+}
+
+impl fmt::Debug for SetRelayTokenInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetRelayTokenInput")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusSnapshot {
+    pub state: RelayConnectionState,
+    pub server_url: String,
+    pub last_seq: i64,
+    pub outbox_pending_count: i64,
+    pub last_synced_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateConversationInput {
+    pub id: Option<String>,
+    pub kind: ConversationKind,
+    pub title: String,
+    pub created_by: String,
+    pub member_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayMessageRequest {
+    pub client_msg_id: String,
+    pub conversation_id: String,
+    pub sender_principal_id: String,
+    #[serde(default)]
+    pub on_behalf_of_human_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default = "default_message_type")]
+    pub msg_type: MessageType,
+    pub content: Value,
+}
+
+fn default_message_type() -> MessageType {
+    MessageType::Text
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayMessageAck {
+    pub client_msg_id: String,
+    pub server_msg_id: String,
+    pub server_seq: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorySnapshot {
+    pub principals: Vec<Principal>,
+    pub conversations: Vec<Conversation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

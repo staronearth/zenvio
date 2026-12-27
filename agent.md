@@ -7,7 +7,7 @@
 - **设计权威文档（Source of Truth）**：
   - 系统架构与领域模型：[docs/architecture.md](./docs/architecture.md)
   - v0.1 MVP 里程碑与非目标：[docs/mvp-plan.md](./docs/mvp-plan.md)
-- **当前阶段**：已完成 **M0（工程初始化与架构定稿）**、**M1（Cargo Workspace + SQLite 本地存储 + 三栏 UI 工作台骨架）** 与 **M2（个人 Agent 流式对话 + OpenAI-compatible/Anthropic Provider + OS Keyring 安全凭据）**；后续功能按 `docs/mvp-plan.md` 中的 M3–M4 逐步落地。
+- **当前阶段**：已完成 **M0（工程初始化与架构定稿）**、**M1（Cargo Workspace + SQLite 本地存储 + 三栏 UI 工作台骨架）**、**M2（个人 Agent 流式对话 + OpenAI-compatible/Anthropic Provider + OS Keyring 安全凭据）** 与 **M3（轻量 Rust 中继同步服务 + WebSocket/REST 增量同步 + Outbox 离线重放 + 联系人与群组 UI）**；后续功能按 `docs/mvp-plan.md` 中的 M4 逐步落地。
 
 ## 技术栈（已定稿）
 
@@ -29,7 +29,7 @@
 │   └── mvp-plan.md                    # v0.1 MVP 里程碑计划与 Phase 2 Backlog
 ├── crates/
 │   ├── zenvio-protocol/               # 共享领域、同步、审批、A2A 与工作台协议类型
-│   └── zenvio-server/                 # 轻量 Rust 中继与增量同步后端（Axum + WS + REST）
+│   └── zenvio-server/                 # 轻量 Rust 中继与增量同步后端（Axum + SQLite + Token 鉴权 + WS 扇出 + REST）
 ├── src-tauri/                         # Tauri v2 桌面端后端（package: zenvio, lib: zenvio_lib）
 │   ├── Cargo.toml
 │   ├── build.rs
@@ -38,10 +38,11 @@
 │   ├── icons/
 │   └── src/
 │       ├── main.rs                    # 桌面端入口
-│       ├── lib.rs                     # Tauri 启动、SQLite/Keyring 初始化与 IPC 注册
-│       ├── commands.rs                # Tauri IPC 命令（工作台、模型配置、密钥管理、流式对话）与事件发射
-│       ├── db/mod.rs                  # bundled SQLite 迁移、种子数据与仓储层
+│       ├── lib.rs                     # Tauri 启动、SQLite/Keyring/SyncEngine 初始化与 IPC 注册
+│       ├── commands.rs                # Tauri IPC 命令（工作台、会话创建、模型/中继配置、密钥管理、同步控制、流式对话）
+│       ├── db/mod.rs                  # bundled SQLite 迁移（含 relay_configs）、种子数据、Outbox 与增量同步仓储
 │       ├── secrets/mod.rs             # SecretStore 抽象（OS Keyring 生产实现 + 测试内存实现）
+│       ├── sync/mod.rs                # 桌面端 SyncEngine（WS 实时重连 + REST cursor 追赶 + 幂等 Outbox 刷新）
 │       └── agent/
 │           ├── runtime.rs             # 个人静使流式对话循环、取消管理与本地 mock 测试
 │           └── providers/             # LlmProvider trait（openai.rs / anthropic.rs SSE 流式）
@@ -64,7 +65,7 @@
     │   └── workbench.test.ts          # 工作台核心交互与回退逻辑单元测试
     └── components/
         ├── ui/                        # shadcn/ui 基础组件（Button/Badge/Card/Input/Textarea/Separator）
-        └── workbench/                 # 三栏工作台组件（LeftSidebar/CenterStream/RightPanel/ApprovalCard/ModelSettingsDialog）
+        └── workbench/                 # 三栏工作台组件（LeftSidebar/CenterStream/RightPanel/ApprovalCard/ModelSettingsDialog/NewConversationDialog）
 ```
 
 ## 核心架构不变量（必须遵守）
@@ -91,8 +92,8 @@
   - `cargo check --workspace`
 - 全工作区单元测试与集成测试：
   - `cargo test --workspace`
-- 启动本地中继同步服务（默认监听 `127.0.0.1:8787`）：
-  - `cargo run -p zenvio-server`
+- 启动本地中继同步服务（默认监听 `127.0.0.1:8787`，可通过 `ZENVIO_BIND_ADDR` / `ZENVIO_WORKSPACE_TOKEN` / `ZENVIO_SERVER_DB` 配置）：
+  - `ZENVIO_WORKSPACE_TOKEN=zenvio-dev-token cargo run -p zenvio-server`
 
 ### 前端开发与检查
 

@@ -65,6 +65,63 @@ export interface SyncCursor {
   updatedAt: string;
 }
 
+export type SyncEventKind =
+  | "principal_upserted"
+  | "conversation_created"
+  | "conversation_updated"
+  | "message_created"
+  | "approval_updated"
+  | "presence_changed";
+
+export interface SyncEvent {
+  seq: number;
+  eventType: SyncEventKind;
+  conversationId: string | null;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type RelayConnectionState =
+  | "offline"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "auth_failed";
+
+export interface RelayConfigSummary {
+  serverUrl: string;
+  tokenRef: string;
+  hasToken: boolean;
+  autoConnect: boolean;
+  updatedAt: string;
+}
+
+export interface SaveRelayConfigInput {
+  serverUrl: string;
+  autoConnect: boolean;
+}
+
+export interface SetRelayTokenInput {
+  token: string;
+}
+
+export interface SyncStatusSnapshot {
+  state: RelayConnectionState;
+  serverUrl: string;
+  lastSeq: number;
+  outboxPendingCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+}
+
+export interface CreateConversationInput {
+  id?: string | null;
+  kind: ConversationKind;
+  title: string;
+  createdBy: string;
+  memberIds: string[];
+}
+
 export type ApprovalActionType = "send_message" | "mcp_tool_call" | "a2a_delegate";
 export type ApprovalStatus =
   | "pending"
@@ -217,6 +274,8 @@ export interface WorkbenchSnapshot {
   mcpServers: McpServerSummary[];
   syncCursor: SyncCursor;
   outboxPendingCount: number;
+  relayConfig: RelayConfigSummary;
+  syncStatus: SyncStatusSnapshot;
   activeTasks: A2aTask[];
 }
 

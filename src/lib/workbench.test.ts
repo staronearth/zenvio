@@ -134,4 +134,72 @@ describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
     expect(completed?.message?.senderPrincipalId).toBe("agent_lin");
     expect(completed?.message?.content.text).toBe(deltas.join(""));
   });
+
+  it("creates direct and multi-agent group conversations cleanly", () => {
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
+
+    const group = backend.createConversation({
+      kind: "group",
+      title: "发布协同群",
+      createdBy: "human_lin",
+      memberIds: ["human_lin", "agent_lin", "human_chen", "agent_chen"],
+    });
+    expect(group.kind).toBe("group");
+    expect(group.memberIds).toEqual(["human_lin", "agent_lin", "human_chen", "agent_chen"]);
+
+    const dm = backend.createConversation({
+      kind: "human_dm",
+      title: "沈微",
+      createdBy: "human_lin",
+      memberIds: ["human_shen"],
+    });
+    expect(dm.memberIds).toEqual(["human_lin", "human_shen"]);
+    expect(backend.bootstrap().conversations.some((c) => c.id === group.id)).toBe(true);
+    expect(backend.bootstrap().conversations.some((c) => c.id === dm.id)).toBe(true);
+  });
+
+  it("manages relay settings, isolates workspace token, and flushes outbox on connect/sync", () => {
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
+    const secretToken = "zenvio-relay-token-never-in-snapshot";
+
+    expect(() => backend.connectSync()).toThrow();
+    expect(backend.bootstrap().syncStatus.state).toBe("auth_failed");
+
+    const savedCfg = backend.saveRelayConfig({
+      serverUrl: "http://127.0.0.1:8787/",
+      autoConnect: true,
+    });
+    expect(savedCfg.serverUrl).toBe("http://127.0.0.1:8787");
+    expect(savedCfg.autoConnect).toBe(true);
+
+    const withToken = backend.setRelayToken({ token: secretToken });
+    expect(withToken.hasToken).toBe(true);
+    expect(JSON.stringify(backend.bootstrap())).not.toContain(secretToken);
+
+    // Queue offline message then connect + sync
+    const sent = backend.sendMessage({
+      conversationId: "conv_group_rnd",
+      senderPrincipalId: "human_lin",
+      text: "离线待同步消息",
+      replyToMessageId: null,
+    });
+    expect(sent.message.deliveryState).toBe("local_pending");
+    expect(backend.bootstrap().outboxPendingCount).toBe(1);
+
+    const connectedStatus = backend.connectSync();
+    expect(connectedStatus.state).toBe("connected");
+    expect(connectedStatus.outboxPendingCount).toBe(0);
+    expect(connectedStatus.lastSeq).toBeGreaterThanOrEqual(1);
+
+    const updatedMsg = backend
+      .bootstrap()
+      .messagesByConversation.conv_group_rnd?.find((m) => m.id === sent.message.id);
+    expect(updatedMsg?.deliveryState).toBe("sent");
+
+    const disconnected = backend.disconnectSync();
+    expect(disconnected.state).toBe("offline");
+
+    const cleared = backend.deleteRelayToken();
+    expect(cleared.hasToken).toBe(false);
+  });
 });

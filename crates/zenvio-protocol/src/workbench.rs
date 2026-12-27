@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     A2aTask, ApprovalRequest, Conversation, DelegationRule, MessageEnvelope, OutboxItem, Principal,
-    SyncCursor,
+    RelayConfigSummary, SyncCursor, SyncStatusSnapshot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +140,8 @@ pub struct WorkbenchSnapshot {
     pub mcp_servers: Vec<McpServerSummary>,
     pub sync_cursor: SyncCursor,
     pub outbox_pending_count: i64,
+    pub relay_config: RelayConfigSummary,
+    pub sync_status: SyncStatusSnapshot,
     pub active_tasks: Vec<A2aTask>,
 }
 

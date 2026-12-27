@@ -9,14 +9,21 @@ import type {
   ApprovalDecisionInput,
   ApprovalDecisionOutput,
   ApprovalRequest,
+  Conversation,
+  CreateConversationInput,
   DelegationRule,
   DeleteApiKeyInput,
   MessageEnvelope,
   OutboxItem,
+  RelayConfigSummary,
   SaveAgentConfigInput,
+  SaveRelayConfigInput,
   SendMessageInput,
   SendMessageOutput,
   SetApiKeyInput,
+  SetRelayTokenInput,
+  SyncEvent,
+  SyncStatusSnapshot,
   WorkbenchSnapshot,
 } from "./protocol";
 
@@ -350,10 +357,25 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
     ],
     syncCursor: {
       scope: "workspace:ws_zenvio",
-      lastSeq: 6,
+      lastSeq: 0,
       updatedAt: t4,
     },
     outboxPendingCount: 0,
+    relayConfig: {
+      serverUrl: "http://127.0.0.1:8787",
+      tokenRef: "zenvio:keyring:relay:workspace_token",
+      hasToken: false,
+      autoConnect: false,
+      updatedAt: t0,
+    },
+    syncStatus: {
+      state: "offline",
+      serverUrl: "http://127.0.0.1:8787",
+      lastSeq: 0,
+      outboxPendingCount: 0,
+      lastSyncedAt: null,
+      lastError: null,
+    },
     activeTasks: [
       {
         id: "a2a_sync_review",
@@ -383,6 +405,7 @@ export class InMemoryWorkbenchBackend {
   private snapshot: WorkbenchSnapshot;
   private secrets = new Map<string, string>();
   private streamListeners = new Set<(event: AgentStreamEvent) => void>();
+  private syncStatusListeners = new Set<(status: SyncStatusSnapshot) => void>();
   private cancelledTurns = new Set<string>();
   private counter = 1;
   private streamDelayMs: number;
@@ -397,6 +420,23 @@ export class InMemoryWorkbenchBackend {
     return () => {
       this.streamListeners.delete(listener);
     };
+  }
+
+  onSyncStatus(listener: (status: SyncStatusSnapshot) => void): () => void {
+    this.syncStatusListeners.add(listener);
+    return () => {
+      this.syncStatusListeners.delete(listener);
+    };
+  }
+
+  private emitSyncStatus() {
+    this.snapshot.syncStatus.lastSeq = this.snapshot.syncCursor.lastSeq;
+    this.snapshot.syncStatus.outboxPendingCount = this.snapshot.outboxPendingCount;
+    this.snapshot.syncStatus.serverUrl = this.snapshot.relayConfig.serverUrl;
+    const copy = structuredClone(this.snapshot.syncStatus);
+    for (const listener of this.syncStatusListeners) {
+      listener(copy);
+    }
   }
 
   private emitStream(event: AgentStreamEvent) {
@@ -463,6 +503,119 @@ export class InMemoryWorkbenchBackend {
     cfg.hasApiKey = false;
     cfg.updatedAt = new Date().toISOString();
     return structuredClone(cfg);
+  }
+
+  saveRelayConfig(input: SaveRelayConfigInput): RelayConfigSummary {
+    const serverUrl = input.serverUrl.trim().replace(/\/+$/, "");
+    if (!serverUrl || (!serverUrl.startsWith("http://") && !serverUrl.startsWith("https://"))) {
+      throw new Error("serverUrl must start with http:// or https://");
+    }
+    this.snapshot.relayConfig = {
+      ...this.snapshot.relayConfig,
+      serverUrl,
+      autoConnect: input.autoConnect,
+      updatedAt: new Date().toISOString(),
+    };
+    this.emitSyncStatus();
+    return structuredClone(this.snapshot.relayConfig);
+  }
+
+  setRelayToken(input: SetRelayTokenInput): RelayConfigSummary {
+    const trimmed = input.token.trim();
+    const tokenRef = this.snapshot.relayConfig.tokenRef;
+    if (trimmed) {
+      this.secrets.set(tokenRef, trimmed);
+      this.snapshot.relayConfig.hasToken = true;
+    } else {
+      this.secrets.delete(tokenRef);
+      this.snapshot.relayConfig.hasToken = false;
+    }
+    this.snapshot.relayConfig.updatedAt = new Date().toISOString();
+    return structuredClone(this.snapshot.relayConfig);
+  }
+
+  deleteRelayToken(): RelayConfigSummary {
+    this.secrets.delete(this.snapshot.relayConfig.tokenRef);
+    this.snapshot.relayConfig.hasToken = false;
+    this.snapshot.relayConfig.updatedAt = new Date().toISOString();
+    return structuredClone(this.snapshot.relayConfig);
+  }
+
+  connectSync(): SyncStatusSnapshot {
+    if (!this.snapshot.relayConfig.hasToken) {
+      this.snapshot.syncStatus.state = "auth_failed";
+      this.snapshot.syncStatus.lastError = "尚未配置工作区 Token，请先在中继设置中保存至系统钥匙串";
+      this.emitSyncStatus();
+      throw new Error(this.snapshot.syncStatus.lastError);
+    }
+    this.snapshot.syncStatus.state = "connected";
+    this.snapshot.syncStatus.lastError = null;
+    return this.triggerSync();
+  }
+
+  disconnectSync(): SyncStatusSnapshot {
+    this.snapshot.syncStatus.state = "offline";
+    this.snapshot.syncStatus.lastError = null;
+    this.emitSyncStatus();
+    return structuredClone(this.snapshot.syncStatus);
+  }
+
+  triggerSync(): SyncStatusSnapshot {
+    if (!this.snapshot.relayConfig.hasToken) {
+      this.snapshot.syncStatus.state = "auth_failed";
+      this.snapshot.syncStatus.lastError = "尚未配置工作区 Token，请先在中继设置中保存至系统钥匙串";
+      this.emitSyncStatus();
+      throw new Error(this.snapshot.syncStatus.lastError);
+    }
+    const now = new Date().toISOString();
+    for (const msgs of Object.values(this.snapshot.messagesByConversation)) {
+      for (const msg of msgs) {
+        if (msg.deliveryState === "local_pending") {
+          this.snapshot.syncCursor.lastSeq += 1;
+          msg.serverSeq = this.snapshot.syncCursor.lastSeq;
+          msg.deliveryState = "sent";
+        }
+      }
+    }
+    this.snapshot.outboxPendingCount = 0;
+    this.snapshot.syncCursor.updatedAt = now;
+    this.snapshot.syncStatus.lastSyncedAt = now;
+    this.snapshot.syncStatus.lastError = null;
+    this.emitSyncStatus();
+    return structuredClone(this.snapshot.syncStatus);
+  }
+
+  createConversation(input: CreateConversationInput): Conversation {
+    const title = input.title.trim();
+    if (!title) {
+      throw new Error("conversation title cannot be empty");
+    }
+    const now = new Date().toISOString();
+    const convId = input.id?.trim() || `conv_local_${this.counter++}`;
+    const memberIds = Array.from(new Set([input.createdBy, ...input.memberIds].filter(Boolean)));
+    const conv: Conversation = {
+      id: convId,
+      kind: input.kind,
+      title,
+      createdBy: input.createdBy,
+      lastMessageId: null,
+      lastActivityAt: now,
+      createdAt: now,
+      memberIds,
+    };
+    this.snapshot.conversations = [
+      ...this.snapshot.conversations.filter((c) => c.kind === "agent_dm"),
+      conv,
+      ...this.snapshot.conversations.filter((c) => c.kind !== "agent_dm"),
+    ];
+    this.snapshot.messagesByConversation[conv.id] = [];
+    if (this.snapshot.syncStatus.state !== "connected") {
+      this.snapshot.outboxPendingCount += 1;
+    } else {
+      this.snapshot.syncCursor.lastSeq += 1;
+    }
+    this.emitSyncStatus();
+    return structuredClone(conv);
   }
 
   sendMessage(input: SendMessageInput): SendMessageOutput {
@@ -777,6 +930,55 @@ export async function deleteAgentApiKey(input: DeleteApiKeyInput): Promise<Agent
   return fallbackBackend.deleteApiKey(input);
 }
 
+export async function saveRelayConfig(input: SaveRelayConfigInput): Promise<RelayConfigSummary> {
+  if (isTauriRuntime()) {
+    return invoke<RelayConfigSummary>("relay_config_save", { input });
+  }
+  return fallbackBackend.saveRelayConfig(input);
+}
+
+export async function setRelayToken(input: SetRelayTokenInput): Promise<RelayConfigSummary> {
+  if (isTauriRuntime()) {
+    return invoke<RelayConfigSummary>("relay_token_set", { input });
+  }
+  return fallbackBackend.setRelayToken(input);
+}
+
+export async function deleteRelayToken(): Promise<RelayConfigSummary> {
+  if (isTauriRuntime()) {
+    return invoke<RelayConfigSummary>("relay_token_delete");
+  }
+  return fallbackBackend.deleteRelayToken();
+}
+
+export async function connectSync(): Promise<SyncStatusSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<SyncStatusSnapshot>("sync_connect");
+  }
+  return fallbackBackend.connectSync();
+}
+
+export async function disconnectSync(): Promise<SyncStatusSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<SyncStatusSnapshot>("sync_disconnect");
+  }
+  return fallbackBackend.disconnectSync();
+}
+
+export async function triggerSync(): Promise<SyncStatusSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<SyncStatusSnapshot>("sync_trigger");
+  }
+  return fallbackBackend.triggerSync();
+}
+
+export async function createConversation(input: CreateConversationInput): Promise<Conversation> {
+  if (isTauriRuntime()) {
+    return invoke<Conversation>("conversation_create", { input });
+  }
+  return fallbackBackend.createConversation(input);
+}
+
 export async function decideApproval(
   input: ApprovalDecisionInput,
 ): Promise<ApprovalDecisionOutput> {
@@ -788,17 +990,30 @@ export async function decideApproval(
 
 export async function subscribeWorkbenchEvents(handlers: {
   onMessageReceived: (message: MessageEnvelope) => void;
+  onConversationUpdated: (conversation: Conversation) => void;
   onApprovalUpdated: (approval: ApprovalRequest) => void;
   onAgentStream: (event: AgentStreamEvent) => void;
+  onSyncStatus: (status: SyncStatusSnapshot) => void;
+  onSyncEvent?: (event: SyncEvent) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) {
-    return fallbackBackend.onStream(handlers.onAgentStream);
+    const unsubStream = fallbackBackend.onStream(handlers.onAgentStream);
+    const unsubStatus = fallbackBackend.onSyncStatus(handlers.onSyncStatus);
+    return () => {
+      unsubStream();
+      unsubStatus();
+    };
   }
 
   const unlisteners: UnlistenFn[] = [];
   unlisteners.push(
     await listen<MessageEnvelope>("zenvio://message/received", (event) => {
       handlers.onMessageReceived(event.payload);
+    }),
+  );
+  unlisteners.push(
+    await listen<Conversation>("zenvio://conversation/updated", (event) => {
+      handlers.onConversationUpdated(event.payload);
     }),
   );
   unlisteners.push(
@@ -811,6 +1026,19 @@ export async function subscribeWorkbenchEvents(handlers: {
       handlers.onAgentStream(event.payload);
     }),
   );
+  unlisteners.push(
+    await listen<SyncStatusSnapshot>("zenvio://sync/status", (event) => {
+      handlers.onSyncStatus(event.payload);
+    }),
+  );
+  if (handlers.onSyncEvent) {
+    const cb = handlers.onSyncEvent;
+    unlisteners.push(
+      await listen<SyncEvent>("zenvio://sync/event", (event) => {
+        cb(event.payload);
+      }),
+    );
+  }
 
   return () => {
     for (const unlisten of unlisteners) {

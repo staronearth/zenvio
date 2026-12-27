@@ -1,0 +1,47 @@
+[package]
+name = "zenvio"
+version.workspace = true
+description = "Zenvio (静使) — AI-native enterprise personal Agent communication and collaboration platform"
+authors.workspace = true
+license.workspace = true
+repository = ""
+edition.workspace = true
+rust-version = "1.85.0"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "zenvio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.5.6" }
+
+[dependencies]
+chrono.workspace = true
+futures-util.workspace = true
+log = "0.4"
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.10.3" }
+tauri-plugin-log = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true
+zenvio-protocol.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service"] }
+
+[dev-dependencies]
+axum.workspace = true
+zenvio-server = { path = "../crates/zenvio-server" }

@@ -143,6 +143,7 @@ export interface ApprovalRequest {
   targetSummary: string;
   payload: Record<string, unknown>;
   editedPayload: Record<string, unknown> | null;
+  executionResult: Record<string, unknown> | null;
   rationale: string;
   status: ApprovalStatus;
   matchedRuleId: string | null;
@@ -173,23 +174,66 @@ export interface DelegationRule {
   updatedAt: string;
 }
 
+export interface ToggleDelegationRuleInput {
+  ruleId: string;
+  enabled: boolean;
+}
+
+export interface DeleteDelegationRuleInput {
+  ruleId: string;
+}
+
+export interface ProposalOutcome {
+  approval: ApprovalRequest;
+  autoApproved: boolean;
+  cardMessage: MessageEnvelope | null;
+  emittedMessage: MessageEnvelope | null;
+  toolOutput: Record<string, unknown> | null;
+}
+
 export type A2aTaskStatus =
   | "submitted"
   | "working"
   | "waiting_approval"
+  | "input_required"
   | "completed"
   | "rejected"
   | "failed";
+
+export interface AgentCapabilityCard {
+  agentId: string;
+  name: string;
+  description: string;
+  capabilities: string[];
+  protocolVersion: string;
+  localOnly: boolean;
+}
 
 export interface A2aTask {
   id: string;
   initiatorPrincipalId: string;
   targetAgentId: string;
+  conversationId: string | null;
   title: string;
   status: A2aTaskStatus;
+  summary: string | null;
   approvalRequestId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface A2aDelegateInput {
+  targetConversationId: string;
+  targetAgentId: string;
+  instruction: string;
+  draftText?: string | null;
+}
+
+export interface A2aDelegateOutput {
+  task: A2aTask;
+  approval: ApprovalRequest | null;
+  emittedMessage: MessageEnvelope | null;
+  autoApproved: boolean;
 }
 
 export type LlmProviderKind = "openai_compatible" | "anthropic";
@@ -251,14 +295,56 @@ export interface AgentStreamEvent {
 export type McpTransport = "stdio" | "http";
 export type McpToolPolicy = "require_approval" | "read_only_auto";
 
+export interface McpToolInfo {
+  name: string;
+  description: string | null;
+  inputSchema: Record<string, unknown>;
+}
+
 export interface McpServerSummary {
   id: string;
   name: string;
   transport: McpTransport;
   commandOrUrl: string;
+  args: string[];
   defaultToolPolicy: McpToolPolicy;
   enabled: boolean;
   status: string;
+  tokenRef: string | null;
+  hasAuthToken: boolean;
+  tools: McpToolInfo[];
+  lastError: string | null;
+}
+
+export interface SaveMcpServerInput {
+  id?: string | null;
+  name: string;
+  transport: McpTransport;
+  commandOrUrl: string;
+  args: string[];
+  defaultToolPolicy: McpToolPolicy;
+  enabled: boolean;
+}
+
+export interface DeleteMcpServerInput {
+  serverId: string;
+}
+
+export interface SetMcpTokenInput {
+  serverId: string;
+  token: string;
+}
+
+export interface DeleteMcpTokenInput {
+  serverId: string;
+}
+
+export interface McpToolCallInput {
+  serverId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  conversationId: string;
+  rationale?: string | null;
 }
 
 export interface WorkbenchSnapshot {
@@ -277,6 +363,7 @@ export interface WorkbenchSnapshot {
   relayConfig: RelayConfigSummary;
   syncStatus: SyncStatusSnapshot;
   activeTasks: A2aTask[];
+  agentCards: AgentCapabilityCard[];
 }
 
 export interface SendMessageInput {
@@ -295,4 +382,5 @@ export interface ApprovalDecisionOutput {
   approval: ApprovalRequest;
   createdRule: DelegationRule | null;
   emittedMessage: MessageEnvelope | null;
+  toolOutput: Record<string, unknown> | null;
 }

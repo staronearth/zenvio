@@ -56,8 +56,9 @@ interface CenterStreamProps {
   onSendMessage: (text: string) => Promise<void>;
   onCancelStream: (turnId: string) => Promise<void>;
   onDismissStreamError: () => void;
-  onOpenSettings: (tab?: "model" | "relay") => void;
+  onOpenSettings: (tab?: "model" | "relay" | "mcp") => void;
   onDecideApproval: (input: ApprovalDecisionInput) => Promise<void>;
+  onAgentDraftAssist: (instruction: string) => Promise<void>;
 }
 
 function formatTime(iso: string): string {
@@ -86,9 +87,11 @@ export function CenterStream({
   onDismissStreamError,
   onOpenSettings,
   onDecideApproval,
+  onAgentDraftAssist,
 }: CenterStreamProps) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [drafting, setDrafting] = useState(false);
 
   const isStreamingHere =
     activeStream?.status === "streaming" && activeStream.conversationId === conversation?.id;
@@ -106,6 +109,19 @@ export function CenterStream({
       setDraft("");
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleDraftAssist = async () => {
+    if (!conversation || drafting) return;
+    const instruction =
+      draft.trim() || `结合「${conversation.title}」最新上下文起草一条简明协同回复`;
+    setDrafting(true);
+    try {
+      await onAgentDraftAssist(instruction);
+      setDraft("");
+    } finally {
+      setDrafting(false);
     }
   };
 
@@ -374,15 +390,30 @@ export function CenterStream({
                   停止生成
                 </Button>
               ) : (
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={sending || !draft.trim()}
-                  onClick={() => void handleSubmit()}
-                >
-                  <SendHorizontal />
-                  发送
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {conversation.kind !== "agent_dm" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={drafting}
+                      onClick={() => void handleDraftAssist()}
+                      title="由个人静使结合上下文起草协同回复，并经审批门禁确认后发送"
+                    >
+                      <Bot />
+                      {drafting ? "起草中..." : "请静使起草"}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={sending || !draft.trim()}
+                    onClick={() => void handleSubmit()}
+                  >
+                    <SendHorizontal />
+                    发送
+                  </Button>
+                </div>
               )}
             </div>
           </div>

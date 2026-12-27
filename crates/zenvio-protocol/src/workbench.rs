@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
-    A2aTask, ApprovalRequest, Conversation, DelegationRule, MessageEnvelope, OutboxItem, Principal,
-    RelayConfigSummary, SyncCursor, SyncStatusSnapshot,
+    A2aTask, AgentCapabilityCard, ApprovalRequest, Conversation, DelegationRule, MessageEnvelope,
+    OutboxItem, Principal, RelayConfigSummary, SyncCursor, SyncStatusSnapshot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,16 +114,85 @@ pub enum McpToolPolicy {
     ReadOnlyAuto,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerSummary {
     pub id: String,
     pub name: String,
     pub transport: McpTransport,
     pub command_or_url: String,
+    #[serde(default)]
+    pub args: Vec<String>,
     pub default_tool_policy: McpToolPolicy,
     pub enabled: bool,
     pub status: String,
+    #[serde(default)]
+    pub token_ref: Option<String>,
+    #[serde(default)]
+    pub has_auth_token: bool,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveMcpServerInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub transport: McpTransport,
+    pub command_or_url: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub default_tool_policy: McpToolPolicy,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteMcpServerInput {
+    pub server_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMcpTokenInput {
+    pub server_id: String,
+    pub token: String,
+}
+
+impl fmt::Debug for SetMcpTokenInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetMcpTokenInput")
+            .field("server_id", &self.server_id)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteMcpTokenInput {
+    pub server_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolCallInput {
+    pub server_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub conversation_id: String,
+    pub rationale: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +213,8 @@ pub struct WorkbenchSnapshot {
     pub relay_config: RelayConfigSummary,
     pub sync_status: SyncStatusSnapshot,
     pub active_tasks: Vec<A2aTask>,
+    #[serde(default)]
+    pub agent_cards: Vec<AgentCapabilityCard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,4 +239,6 @@ pub struct ApprovalDecisionOutput {
     pub approval: ApprovalRequest,
     pub created_rule: Option<DelegationRule>,
     pub emitted_message: Option<MessageEnvelope>,
+    #[serde(default)]
+    pub tool_output: Option<Value>,
 }

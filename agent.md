@@ -7,13 +7,13 @@
 - **设计权威文档（Source of Truth）**：
   - 系统架构与领域模型：[docs/architecture.md](./docs/architecture.md)
   - v0.1 MVP 里程碑与非目标：[docs/mvp-plan.md](./docs/mvp-plan.md)
-- **当前阶段**：已完成 **M0（工程初始化与架构定稿）**、**M1（Cargo Workspace + SQLite 本地存储 + 三栏 UI 工作台骨架）**、**M2（个人 Agent 流式对话 + OpenAI-compatible/Anthropic Provider + OS Keyring 安全凭据）** 与 **M3（轻量 Rust 中继同步服务 + WebSocket/REST 增量同步 + Outbox 离线重放 + 联系人与群组 UI）**；后续功能按 `docs/mvp-plan.md` 中的 M4 逐步落地。
+- **当前阶段**：**v0.1 MVP 全部里程碑（M0–M4）已完成**，包含工程底座、Cargo Workspace + SQLite、OS Keyring + OpenAI/Anthropic 流式对话、轻量中继同步服务 + WS/REST + Outbox、Approval Gate + 规则委托、MCP（stdio/HTTP）工具桥接与本地 A2A 多 Agent 协同；Phase 2 规划（OIDC/SSO、E2EE、远端 A2A 联邦、移动端）详见 `docs/mvp-plan.md`。
 
 ## 技术栈（已定稿）
 
 - **桌面端与后端**：**Rust Cargo Workspace + Tauri v2**（根 `Cargo.toml` 统一管理 `crates/zenvio-protocol`、`crates/zenvio-server` 与 `src-tauri/`），采用 **Local-First（bundled SQLite + 离线 Outbox）** 搭配轻量 Rust 中继同步服务（Axum + Tokio WebSocket 实时收发 + REST 单调 `seq` 增量同步）。
 - **前端工具链与框架**：**Vite+ (`vp`)**（VoidZero 统一前端工具链，覆盖 Vite/Rolldown、Vitest、Oxlint、Oxfmt 与 Vite Task）+ **React 19 + TypeScript** + **Tailwind CSS v4 + shadcn/ui**，构建三栏极简（“静”）企业 IM 工作台（左栏导航/会话/目录、中栏消息流与内嵌审批卡片、右栏静使上下文/待审批/MCP 工具状态）。
-- **Agent 运行时与扩展**：已实现 Rust 原生流式对话循环 + `LlmProvider`（OpenAI-compatible 与直连 Anthropic SSE 流式）+ OS Keyring（`SecretStore`）；M4 将接入 MCP 客户端（stdio / HTTP）与 A2A 本地多 Agent 协同（远端联邦延后至 Phase 2）。
+- **Agent 运行时与扩展**：已完整实现 Rust 原生流式对话循环 + `LlmProvider`（OpenAI-compatible 与直连 Anthropic SSE 流式）+ OS Keyring（`SecretStore`）+ **Approval Gate 与委托规则引擎** + **MCP JSON-RPC 2.0 客户端（stdio / HTTP）** + **本地 A2A Agent Card 与多 Agent 协同任务生命周期**（远端联邦延后至 Phase 2）。
 - **安全与密钥（v0.1）**：轻量账号 / Workspace Token + TLS；API Keys 与敏感凭据统一存储在操作系统钥匙串（OS `keyring`）。
 
 ## 仓库目录结构
@@ -38,13 +38,16 @@
 │   ├── icons/
 │   └── src/
 │       ├── main.rs                    # 桌面端入口
-│       ├── lib.rs                     # Tauri 启动、SQLite/Keyring/SyncEngine 初始化与 IPC 注册
-│       ├── commands.rs                # Tauri IPC 命令（工作台、会话创建、模型/中继配置、密钥管理、同步控制、流式对话）
-│       ├── db/mod.rs                  # bundled SQLite 迁移（含 relay_configs）、种子数据、Outbox 与增量同步仓储
+│       ├── lib.rs                     # Tauri 启动、SQLite/Keyring/SyncEngine/McpManager 初始化与 IPC 注册
+│       ├── commands.rs                # Tauri IPC 命令（工作台、会话、模型/中继/MCP 配置、密钥、审批、规则委托、A2A、同步与流式对话）
+│       ├── db/mod.rs                  # bundled SQLite 迁移（含 relay_configs/a2a_tasks）、规则匹配、Outbox 与增量同步仓储
+│       ├── approval/mod.rs            # ApprovalGateEngine（规则白名单放权/拦截 + 外发/MCP 执行 + A2A 状态联动）
+│       ├── mcp/mod.rs                 # MCP JSON-RPC 2.0 客户端（stdio 子进程 + HTTP Bearer/Session）与工具缓存
 │       ├── secrets/mod.rs             # SecretStore 抽象（OS Keyring 生产实现 + 测试内存实现）
 │       ├── sync/mod.rs                # 桌面端 SyncEngine（WS 实时重连 + REST cursor 追赶 + 幂等 Outbox 刷新）
 │       └── agent/
-│           ├── runtime.rs             # 个人静使流式对话循环、取消管理与本地 mock 测试
+│           ├── a2a.rs                 # 本地 A2A Agent Card 注册与多 Agent 协同任务运行时
+│           ├── runtime.rs             # 个人静使流式对话循环（注入已发现 MCP 工具摘要）、取消管理与本地 mock 测试
 │           └── providers/             # LlmProvider trait（openai.rs / anthropic.rs SSE 流式）
 ├── index.html                         # 前端入口 HTML
 ├── package.json                       # 前端依赖与脚本（npm + vite-plus + Tailwind v4 + Tauri CLI）

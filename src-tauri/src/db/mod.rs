@@ -8,13 +8,14 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use uuid::Uuid;
 use zenvio_protocol::{
-    A2aTask, A2aTaskStatus, AgentConfigSummary, ApprovalActionType, ApprovalDecisionInput,
-    ApprovalDecisionKind, ApprovalDecisionOutput, ApprovalRequest, ApprovalStatus, Conversation,
-    ConversationKind, CreateConversationInput, DelegationDecision, DelegationRule, DeliveryState,
-    LlmProviderKind, McpServerSummary, McpToolPolicy, McpTransport, MessageEnvelope, MessageType,
-    OutboxItem, OutboxStatus, Principal, PrincipalKind, PrincipalStatus, RelayConfigSummary,
-    RelayConnectionState, SaveAgentConfigInput, SaveRelayConfigInput, SendMessageInput,
-    SendMessageOutput, SyncCursor, SyncEvent, SyncEventKind, SyncStatusSnapshot, WorkbenchSnapshot,
+    A2aTask, A2aTaskStatus, AgentCapabilityCard, AgentConfigSummary, ApprovalActionType,
+    ApprovalDecisionInput, ApprovalDecisionKind, ApprovalDecisionOutput, ApprovalRequest,
+    ApprovalStatus, Conversation, ConversationKind, CreateConversationInput, DelegationDecision,
+    DelegationRule, DeliveryState, LlmProviderKind, McpServerSummary, McpToolPolicy, McpTransport,
+    MessageEnvelope, MessageType, OutboxItem, OutboxStatus, Principal, PrincipalKind,
+    PrincipalStatus, RelayConfigSummary, RelayConnectionState, SaveAgentConfigInput,
+    SaveMcpServerInput, SaveRelayConfigInput, SendMessageInput, SendMessageOutput, SyncCursor,
+    SyncEvent, SyncEventKind, SyncStatusSnapshot, WorkbenchSnapshot,
 };
 
 pub const DEFAULT_RELAY_URL: &str = "http://127.0.0.1:8787";
@@ -182,6 +183,19 @@ CREATE TABLE IF NOT EXISTS relay_configs (
   auto_connect INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS a2a_tasks (
+  id TEXT PRIMARY KEY,
+  initiator_principal_id TEXT NOT NULL,
+  target_agent_id TEXT NOT NULL,
+  conversation_id TEXT,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL,
+  summary TEXT,
+  approval_request_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 "#;
 
 pub struct Database {
@@ -249,6 +263,33 @@ impl Database {
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
                 params![&now],
+            )?;
+        }
+
+        let applied_v3: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 3",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if applied_v3.is_none() {
+            let has_result_col = {
+                let mut stmt = conn.prepare("PRAGMA table_info(approval_requests)")?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                cols.iter().any(|c| c == "result_json")
+            };
+            if !has_result_col {
+                conn.execute(
+                    "ALTER TABLE approval_requests ADD COLUMN result_json TEXT",
+                    [],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                params![Utc::now().to_rfc3339()],
             )?;
         }
         Ok(())
@@ -504,16 +545,28 @@ impl Database {
             ],
         )?;
 
-        // Seed MCP servers
+        // Seed MCP servers (tokens stored strictly in OS Keyring via env_key_refs_json)
         tx.execute(
             "INSERT INTO mcp_servers (id, name, transport, command_or_url, args_json, env_key_refs_json, default_tool_policy, enabled, created_at, updated_at)
-             VALUES ('mcp_calendar', 'calendar-mcp', 'stdio', 'npx -y @zenvio/mcp-calendar', '[]', '{}', 'read_only_auto', 1, ?1, ?1)",
+             VALUES ('mcp_calendar', 'calendar-mcp', 'stdio', 'npx', '[\"-y\", \"@zenvio/mcp-calendar\"]', '{}', 'read_only_auto', 1, ?1, ?1)",
             params![t0],
         )?;
         tx.execute(
             "INSERT INTO mcp_servers (id, name, transport, command_or_url, args_json, env_key_refs_json, default_tool_policy, enabled, created_at, updated_at)
-             VALUES ('mcp_docs', 'enterprise-docs-mcp', 'http', 'https://mcp.internal.zenvio.local/docs', '[]', '{}', 'require_approval', 1, ?1, ?1)",
+             VALUES ('mcp_docs', 'enterprise-docs-mcp', 'http', 'https://mcp.internal.zenvio.local/docs', '[]', '{\"authTokenRef\":\"zenvio:keyring:mcp:mcp_docs\"}', 'require_approval', 1, ?1, ?1)",
             params![t0],
+        )?;
+
+        // Seed initial local A2A tasks
+        tx.execute(
+            "INSERT INTO a2a_tasks (id, initiator_principal_id, target_agent_id, conversation_id, title, status, summary, approval_request_id, created_at, updated_at)
+             VALUES ('a2a_sync_review', 'agent_lin', 'agent_chen', 'conv_group_rnd', '与 静使 · 陈序 协调周三 M1 评审议程', 'waiting_approval', '已起草群同步回复，等待主人确认发送。', 'appr_seed_send_recap', '2026-12-27T09:20:00Z', ?1)",
+            params![t3],
+        )?;
+        tx.execute(
+            "INSERT INTO a2a_tasks (id, initiator_principal_id, target_agent_id, conversation_id, title, status, summary, approval_request_id, created_at, updated_at)
+             VALUES ('a2a_digest_daily', 'agent_lin', 'agent_shen', 'conv_agent_dm', '汇总跨群未读上下文并静默归档', 'working', '持续静默整理跨群上下文，不打扰主人。', NULL, '2026-12-27T09:05:00Z', ?1)",
+            params![t1],
         )?;
 
         // Seed sync cursor starting at 0 for real relay catch-up sync
@@ -557,7 +610,7 @@ impl Database {
         let approvals = self.list_approvals()?;
         let delegation_rules = self.list_delegation_rules()?;
         let agent_config = self.get_default_agent_config(&personal_agent.id, secret_store)?;
-        let mcp_servers = self.list_mcp_servers()?;
+        let mcp_servers = self.list_mcp_servers(secret_store)?;
         let sync_cursor = self.get_sync_cursor(WORKSPACE_SYNC_SCOPE)?;
         let outbox_pending_count = self.count_pending_outbox()?;
         let relay_config = self.get_relay_config(secret_store)?;
@@ -569,29 +622,8 @@ impl Database {
             last_synced_at: None,
             last_error: None,
         });
-
-        let active_tasks = vec![
-            A2aTask {
-                id: "a2a_sync_review".to_string(),
-                initiator_principal_id: personal_agent.id.clone(),
-                target_agent_id: "agent_chen".to_string(),
-                title: "与 静使 · 陈序 协调周三 M1 评审议程".to_string(),
-                status: A2aTaskStatus::WaitingApproval,
-                approval_request_id: Some("appr_seed_send_recap".to_string()),
-                created_at: "2026-12-27T09:20:00Z".to_string(),
-                updated_at: "2026-12-27T09:24:00Z".to_string(),
-            },
-            A2aTask {
-                id: "a2a_digest_daily".to_string(),
-                initiator_principal_id: personal_agent.id.clone(),
-                target_agent_id: "agent_shen".to_string(),
-                title: "汇总跨群未读上下文并静默归档".to_string(),
-                status: A2aTaskStatus::Working,
-                approval_request_id: None,
-                created_at: "2026-12-27T09:05:00Z".to_string(),
-                updated_at: "2026-12-27T09:12:00Z".to_string(),
-            },
-        ];
+        let active_tasks = self.list_a2a_tasks()?;
+        let agent_cards = self.list_local_agent_cards()?;
 
         Ok(WorkbenchSnapshot {
             workspace_name: "Zenvio 静使".to_string(),
@@ -609,6 +641,7 @@ impl Database {
             relay_config,
             sync_status,
             active_tasks,
+            agent_cards,
         })
     }
 
@@ -1181,7 +1214,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT id, conversation_id, message_id, agent_principal_id, action_type, target_summary,
-                    payload_json, edited_payload_json, rationale, status, matched_rule_id, decided_at, created_at
+                    payload_json, edited_payload_json, result_json, rationale, status, matched_rule_id, decided_at, created_at
              FROM approval_requests
              ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC",
         )?;
@@ -1195,11 +1228,12 @@ impl Database {
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, Option<String>>(7)?,
-                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(8)?,
                 row.get::<_, String>(9)?,
-                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(10)?,
                 row.get::<_, Option<String>>(11)?,
-                row.get::<_, String>(12)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, String>(13)?,
             ))
         })?;
 
@@ -1214,6 +1248,7 @@ impl Database {
                 target_summary,
                 payload_raw,
                 edited_raw,
+                result_raw,
                 rationale,
                 status_str,
                 matched_rule_id,
@@ -1232,6 +1267,10 @@ impl Database {
                     .as_deref()
                     .map(serde_json::from_str)
                     .transpose()?,
+                execution_result: result_raw
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
                 rationale,
                 status: parse_approval_status(&status_str),
                 matched_rule_id,
@@ -1240,6 +1279,264 @@ impl Database {
             });
         }
         Ok(out)
+    }
+
+    pub fn get_approval(&self, approval_id: &str) -> DbResult<ApprovalRequest> {
+        self.list_approvals()?
+            .into_iter()
+            .find(|a| a.id == approval_id)
+            .ok_or_else(|| DbError::NotFound(format!("approval {approval_id}")))
+    }
+
+    pub fn find_matching_delegation_rule(
+        &self,
+        owner_human_id: &str,
+        action_type: &ApprovalActionType,
+        target_summary: &str,
+        payload: &Value,
+    ) -> DbResult<Option<DelegationRule>> {
+        let rules = self.list_delegation_rules()?;
+        let active: Vec<DelegationRule> = rules
+            .into_iter()
+            .filter(|r| {
+                r.enabled && r.owner_human_id == owner_human_id && &r.action_type == action_type
+            })
+            .collect();
+
+        // Explicit deny takes priority over allow
+        for rule in active.iter().filter(|r| r.decision == DelegationDecision::Deny) {
+            if rule_matches_scope(&rule.scope, target_summary, payload) {
+                return Ok(Some(rule.clone()));
+            }
+        }
+        for rule in active.iter().filter(|r| r.decision == DelegationDecision::Allow) {
+            if rule_matches_scope(&rule.scope, target_summary, payload) {
+                return Ok(Some(rule.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn increment_rule_hit_count(&self, rule_id: &str) -> DbResult<()> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE delegation_rules SET hit_count = hit_count + 1, updated_at = ?1 WHERE id = ?2",
+            params![&now, rule_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_delegation_rule(&self, rule_id: &str, enabled: bool) -> DbResult<DelegationRule> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+            let changed = conn.execute(
+                "UPDATE delegation_rules SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+                params![if enabled { 1 } else { 0 }, &now, rule_id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("delegation rule {rule_id}")));
+            }
+        }
+        self.list_delegation_rules()?
+            .into_iter()
+            .find(|r| r.id == rule_id)
+            .ok_or_else(|| DbError::NotFound(format!("delegation rule {rule_id}")))
+    }
+
+    pub fn delete_delegation_rule(&self, rule_id: &str) -> DbResult<()> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE approval_requests SET matched_rule_id = NULL WHERE matched_rule_id = ?1",
+            params![rule_id],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM delegation_rules WHERE id = ?1",
+            params![rule_id],
+        )?;
+        if deleted == 0 {
+            return Err(DbError::NotFound(format!("delegation rule {rule_id}")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_pending_approval_with_card(
+        &self,
+        conversation_id: &str,
+        agent_principal_id: &str,
+        action_type: ApprovalActionType,
+        target_summary: &str,
+        payload: Value,
+        rationale: &str,
+    ) -> DbResult<(ApprovalRequest, MessageEnvelope)> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let now = Utc::now().to_rfc3339();
+        let approval_id = format!("appr_{}", Uuid::now_v7());
+        let msg_id = format!("msg_{}", Uuid::now_v7());
+        let client_msg_id = format!("cmsg_{}", Uuid::now_v7());
+        let action_type_str = approval_action_str(&action_type);
+
+        let owner_human_id: Option<String> = tx
+            .query_row(
+                "SELECT owner_human_id FROM principals WHERE id = ?1",
+                params![agent_principal_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        let card_content = json!({
+            "approvalId": approval_id,
+            "text": format!("请求审批（{}）：{}", target_summary, rationale),
+        });
+
+        tx.execute(
+            "INSERT INTO messages (id, client_msg_id, conversation_id, sender_principal_id, on_behalf_of_human_id, reply_to_message_id, msg_type, content_json, server_seq, delivery_state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'approval_card', ?6, NULL, 'delivered', ?7)",
+            params![
+                &msg_id,
+                &client_msg_id,
+                conversation_id,
+                agent_principal_id,
+                &owner_human_id,
+                card_content.to_string(),
+                &now
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO approval_requests (id, conversation_id, message_id, agent_principal_id, action_type, target_summary, payload_json, edited_payload_json, result_json, rationale, status, matched_rule_id, decided_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, 'pending', NULL, NULL, ?9)",
+            params![
+                &approval_id,
+                conversation_id,
+                &msg_id,
+                agent_principal_id,
+                action_type_str,
+                target_summary,
+                payload.to_string(),
+                rationale,
+                &now
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE conversations SET last_message_id = ?1, last_activity_at = ?2 WHERE id = ?3",
+            params![&msg_id, &now, conversation_id],
+        )?;
+
+        tx.commit()?;
+
+        let approval = ApprovalRequest {
+            id: approval_id,
+            conversation_id: conversation_id.to_string(),
+            message_id: Some(msg_id.clone()),
+            agent_principal_id: agent_principal_id.to_string(),
+            action_type,
+            target_summary: target_summary.to_string(),
+            payload,
+            edited_payload: None,
+            execution_result: None,
+            rationale: rationale.to_string(),
+            status: ApprovalStatus::Pending,
+            matched_rule_id: None,
+            decided_at: None,
+            created_at: now.clone(),
+        };
+        let card_message = MessageEnvelope {
+            id: msg_id,
+            client_msg_id,
+            conversation_id: conversation_id.to_string(),
+            sender_principal_id: agent_principal_id.to_string(),
+            on_behalf_of_human_id: owner_human_id,
+            reply_to_message_id: None,
+            msg_type: MessageType::ApprovalCard,
+            content: card_content,
+            server_seq: None,
+            delivery_state: DeliveryState::Delivered,
+            created_at: now,
+        };
+        Ok((approval, card_message))
+    }
+
+    pub fn create_audited_approval(
+        &self,
+        conversation_id: &str,
+        agent_principal_id: &str,
+        action_type: ApprovalActionType,
+        target_summary: &str,
+        payload: Value,
+        rationale: &str,
+        status: ApprovalStatus,
+        matched_rule_id: Option<String>,
+        execution_result: Option<Value>,
+    ) -> DbResult<ApprovalRequest> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let now = Utc::now().to_rfc3339();
+        let approval_id = format!("appr_{}", Uuid::now_v7());
+        let action_type_str = approval_action_str(&action_type);
+        let status_str = approval_status_str(&status);
+        let result_str = execution_result
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+
+        conn.execute(
+            "INSERT INTO approval_requests (id, conversation_id, message_id, agent_principal_id, action_type, target_summary, payload_json, edited_payload_json, result_json, rationale, status, matched_rule_id, decided_at, created_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                &approval_id,
+                conversation_id,
+                agent_principal_id,
+                action_type_str,
+                target_summary,
+                payload.to_string(),
+                &result_str,
+                rationale,
+                status_str,
+                &matched_rule_id,
+                &now
+            ],
+        )?;
+
+        Ok(ApprovalRequest {
+            id: approval_id,
+            conversation_id: conversation_id.to_string(),
+            message_id: None,
+            agent_principal_id: agent_principal_id.to_string(),
+            action_type,
+            target_summary: target_summary.to_string(),
+            payload,
+            edited_payload: None,
+            execution_result,
+            rationale: rationale.to_string(),
+            status,
+            matched_rule_id,
+            decided_at: Some(now.clone()),
+            created_at: now,
+        })
+    }
+
+    pub fn mark_approval_execution(
+        &self,
+        approval_id: &str,
+        succeeded: bool,
+        result: Value,
+    ) -> DbResult<ApprovalRequest> {
+        let status_str = if succeeded { "executed" } else { "failed" };
+        {
+            let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+            conn.execute(
+                "UPDATE approval_requests SET status = ?1, result_json = ?2 WHERE id = ?3",
+                params![status_str, result.to_string(), approval_id],
+            )?;
+        }
+        self.get_approval(approval_id)
     }
 
     pub fn list_delegation_rules(&self) -> DbResult<Vec<DelegationRule>> {
@@ -1490,25 +1787,51 @@ impl Database {
         })
     }
 
-    pub fn list_mcp_servers(&self) -> DbResult<Vec<McpServerSummary>> {
+    pub fn list_mcp_servers(
+        &self,
+        secret_store: &dyn SecretStore,
+    ) -> DbResult<Vec<McpServerSummary>> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, transport, command_or_url, default_tool_policy, enabled
+            "SELECT id, name, transport, command_or_url, args_json, env_key_refs_json, default_tool_policy, enabled
              FROM mcp_servers ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], |row| {
-            let transport_str: String = row.get(2)?;
-            let policy_str: String = row.get(4)?;
-            let enabled = row.get::<_, i64>(5)? != 0;
-            Ok(McpServerSummary {
-                id: row.get(0)?,
-                name: row.get(1)?,
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)? != 0,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (id, name, transport_str, command_or_url, args_raw, refs_raw, policy_str, enabled) =
+                item?;
+            let args: Vec<String> = serde_json::from_str(&args_raw).unwrap_or_default();
+            let refs_val: Value = serde_json::from_str(&refs_raw).unwrap_or_else(|_| json!({}));
+            let token_ref = refs_val
+                .get("authTokenRef")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let has_auth_token = token_ref
+                .as_deref()
+                .map(|r| secret_store.has_secret(r).unwrap_or(false))
+                .unwrap_or(false);
+            out.push(McpServerSummary {
+                id,
+                name,
                 transport: if transport_str == "http" {
                     McpTransport::Http
                 } else {
                     McpTransport::Stdio
                 },
-                command_or_url: row.get(3)?,
+                command_or_url,
+                args,
                 default_tool_policy: if policy_str == "read_only_auto" {
                     McpToolPolicy::ReadOnlyAuto
                 } else {
@@ -1520,6 +1843,126 @@ impl Database {
                 } else {
                     "disabled".to_string()
                 },
+                token_ref,
+                has_auth_token,
+                tools: Vec::new(),
+                last_error: None,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_mcp_server(
+        &self,
+        server_id: &str,
+        secret_store: &dyn SecretStore,
+    ) -> DbResult<McpServerSummary> {
+        self.list_mcp_servers(secret_store)?
+            .into_iter()
+            .find(|s| s.id == server_id || s.name == server_id)
+            .ok_or_else(|| DbError::NotFound(format!("mcp server {server_id}")))
+    }
+
+    pub fn save_mcp_server(
+        &self,
+        input: SaveMcpServerInput,
+        secret_store: &dyn SecretStore,
+    ) -> DbResult<McpServerSummary> {
+        let name = input.name.trim().to_string();
+        let command_or_url = input.command_or_url.trim().to_string();
+        if name.is_empty() || command_or_url.is_empty() {
+            return Err(DbError::InvalidInput(
+                "MCP server name and commandOrUrl are required".to_string(),
+            ));
+        }
+
+        let server_id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("mcp_{}", Uuid::now_v7()));
+        let transport_str = match input.transport {
+            McpTransport::Http => "http",
+            McpTransport::Stdio => "stdio",
+        };
+        let policy_str = match input.default_tool_policy {
+            McpToolPolicy::ReadOnlyAuto => "read_only_auto",
+            McpToolPolicy::RequireApproval => "require_approval",
+        };
+        let token_ref = format!("zenvio:keyring:mcp:{server_id}");
+        let refs_json = if input.transport == McpTransport::Http {
+            json!({ "authTokenRef": token_ref }).to_string()
+        } else {
+            "{}".to_string()
+        };
+        let args_json = serde_json::to_string(&input.args)?;
+        let now = Utc::now().to_rfc3339();
+
+        {
+            let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+            conn.execute(
+                "INSERT INTO mcp_servers (id, name, transport, command_or_url, args_json, env_key_refs_json, default_tool_policy, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   transport = excluded.transport,
+                   command_or_url = excluded.command_or_url,
+                   args_json = excluded.args_json,
+                   env_key_refs_json = excluded.env_key_refs_json,
+                   default_tool_policy = excluded.default_tool_policy,
+                   enabled = excluded.enabled,
+                   updated_at = excluded.updated_at",
+                params![
+                    &server_id,
+                    &name,
+                    transport_str,
+                    &command_or_url,
+                    &args_json,
+                    &refs_json,
+                    policy_str,
+                    if input.enabled { 1 } else { 0 },
+                    &now
+                ],
+            )?;
+        }
+        self.get_mcp_server(&server_id, secret_store)
+    }
+
+    pub fn delete_mcp_server(
+        &self,
+        server_id: &str,
+        secret_store: &dyn SecretStore,
+    ) -> DbResult<()> {
+        let existing = self.get_mcp_server(server_id, secret_store)?;
+        if let Some(ref token_ref) = existing.token_ref {
+            let _ = secret_store.delete_secret(token_ref);
+        }
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![&existing.id])?;
+        Ok(())
+    }
+
+    pub fn list_a2a_tasks(&self) -> DbResult<Vec<A2aTask>> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, initiator_principal_id, target_agent_id, conversation_id, title, status, summary, approval_request_id, created_at, updated_at
+             FROM a2a_tasks ORDER BY updated_at DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let status_str: String = row.get(5)?;
+            Ok(A2aTask {
+                id: row.get(0)?,
+                initiator_principal_id: row.get(1)?,
+                target_agent_id: row.get(2)?,
+                conversation_id: row.get(3)?,
+                title: row.get(4)?,
+                status: parse_a2a_status(&status_str),
+                summary: row.get(6)?,
+                approval_request_id: row.get(7)?,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1527,6 +1970,89 @@ impl Database {
             out.push(item?);
         }
         Ok(out)
+    }
+
+    pub fn upsert_a2a_task(&self, task: &A2aTask) -> DbResult<()> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO a2a_tasks (id, initiator_principal_id, target_agent_id, conversation_id, title, status, summary, approval_request_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               summary = excluded.summary,
+               approval_request_id = excluded.approval_request_id,
+               updated_at = excluded.updated_at",
+            params![
+                &task.id,
+                &task.initiator_principal_id,
+                &task.target_agent_id,
+                &task.conversation_id,
+                &task.title,
+                a2a_status_str(&task.status),
+                &task.summary,
+                &task.approval_request_id,
+                &task.created_at,
+                &task.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_a2a_task_for_approval(
+        &self,
+        approval_id: &str,
+        status: A2aTaskStatus,
+        summary: Option<String>,
+    ) -> DbResult<Option<A2aTask>> {
+        let now = Utc::now().to_rfc3339();
+        let changed = {
+            let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+            conn.execute(
+                "UPDATE a2a_tasks SET status = ?1, summary = COALESCE(?2, summary), updated_at = ?3 WHERE approval_request_id = ?4",
+                params![a2a_status_str(&status), &summary, &now, approval_id],
+            )?
+        };
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .list_a2a_tasks()?
+            .into_iter()
+            .find(|t| t.approval_request_id.as_deref() == Some(approval_id)))
+    }
+
+    pub fn list_local_agent_cards(&self) -> DbResult<Vec<AgentCapabilityCard>> {
+        let principals = self.list_principals()?;
+        let cards = principals
+            .into_iter()
+            .filter(|p| p.kind == PrincipalKind::PersonalAgent)
+            .map(|agent| {
+                let capabilities = if agent.id == "agent_lin" {
+                    vec![
+                        "summarize".to_string(),
+                        "draft_reply".to_string(),
+                        "mcp_tools".to_string(),
+                        "local_a2a_coordinate".to_string(),
+                    ]
+                } else {
+                    vec![
+                        "schedule_coordinate".to_string(),
+                        "context_digest".to_string(),
+                        "local_a2a_delegate".to_string(),
+                    ]
+                };
+                AgentCapabilityCard {
+                    agent_id: agent.id,
+                    name: agent.display_name,
+                    description: "企业工作区内本地个人静使，支持静默摘要、草拟与审批门禁协同"
+                        .to_string(),
+                    capabilities,
+                    protocol_version: "0.1".to_string(),
+                    local_only: true,
+                }
+            })
+            .collect();
+        Ok(cards)
     }
 
     pub fn get_sync_cursor(&self, scope: &str) -> DbResult<SyncCursor> {
@@ -1899,6 +2425,7 @@ impl Database {
                 target_summary,
                 payload,
                 edited_payload,
+                execution_result: None,
                 rationale,
                 status: next_status,
                 matched_rule_id,
@@ -1907,6 +2434,7 @@ impl Database {
             },
             created_rule,
             emitted_message,
+            tool_output: None,
         })
     }
 }
@@ -1972,6 +2500,87 @@ fn parse_approval_status(raw: &str) -> ApprovalStatus {
         "failed" => ApprovalStatus::Failed,
         _ => ApprovalStatus::Pending,
     }
+}
+
+fn approval_action_str(action: &ApprovalActionType) -> &'static str {
+    match action {
+        ApprovalActionType::McpToolCall => "mcp_tool_call",
+        ApprovalActionType::A2aDelegate => "a2a_delegate",
+        ApprovalActionType::SendMessage => "send_message",
+    }
+}
+
+fn approval_status_str(status: &ApprovalStatus) -> &'static str {
+    match status {
+        ApprovalStatus::Pending => "pending",
+        ApprovalStatus::Approved => "approved",
+        ApprovalStatus::EditedApproved => "edited_approved",
+        ApprovalStatus::Rejected => "rejected",
+        ApprovalStatus::AutoApproved => "auto_approved",
+        ApprovalStatus::Expired => "expired",
+        ApprovalStatus::Executed => "executed",
+        ApprovalStatus::Failed => "failed",
+    }
+}
+
+fn parse_a2a_status(raw: &str) -> A2aTaskStatus {
+    match raw {
+        "submitted" => A2aTaskStatus::Submitted,
+        "working" => A2aTaskStatus::Working,
+        "waiting_approval" => A2aTaskStatus::WaitingApproval,
+        "input_required" => A2aTaskStatus::InputRequired,
+        "completed" => A2aTaskStatus::Completed,
+        "rejected" => A2aTaskStatus::Rejected,
+        _ => A2aTaskStatus::Failed,
+    }
+}
+
+fn a2a_status_str(status: &A2aTaskStatus) -> &'static str {
+    match status {
+        A2aTaskStatus::Submitted => "submitted",
+        A2aTaskStatus::Working => "working",
+        A2aTaskStatus::WaitingApproval => "waiting_approval",
+        A2aTaskStatus::InputRequired => "input_required",
+        A2aTaskStatus::Completed => "completed",
+        A2aTaskStatus::Rejected => "rejected",
+        A2aTaskStatus::Failed => "failed",
+    }
+}
+
+fn rule_matches_scope(scope: &Value, target_summary: &str, payload: &Value) -> bool {
+    if let Some(expected_target) = scope.get("targetSummary").and_then(Value::as_str) {
+        if expected_target == target_summary {
+            return true;
+        }
+    }
+    if let Some(expected_conv) = scope.get("targetConversationId").and_then(Value::as_str) {
+        if payload
+            .get("targetConversationId")
+            .and_then(Value::as_str)
+            == Some(expected_conv)
+        {
+            return true;
+        }
+    }
+    if let Some(expected_server) = scope.get("server").and_then(Value::as_str) {
+        let payload_server = payload
+            .get("server")
+            .or_else(|| payload.get("serverId"))
+            .and_then(Value::as_str);
+        if payload_server == Some(expected_server) {
+            if let Some(expected_tool) = scope.get("tool").and_then(Value::as_str) {
+                return payload.get("tool").and_then(Value::as_str) == Some(expected_tool);
+            }
+            if scope.get("mode").and_then(Value::as_str) == Some("read_only") {
+                return payload
+                    .get("readOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

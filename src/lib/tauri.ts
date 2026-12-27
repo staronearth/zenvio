@@ -2,6 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type {
+  A2aDelegateInput,
+  A2aDelegateOutput,
+  A2aTask,
   AgentChatInput,
   AgentChatStartOutput,
   AgentConfigSummary,
@@ -13,17 +16,26 @@ import type {
   CreateConversationInput,
   DelegationRule,
   DeleteApiKeyInput,
+  DeleteDelegationRuleInput,
+  DeleteMcpServerInput,
+  DeleteMcpTokenInput,
+  McpServerSummary,
+  McpToolCallInput,
   MessageEnvelope,
   OutboxItem,
+  ProposalOutcome,
   RelayConfigSummary,
   SaveAgentConfigInput,
+  SaveMcpServerInput,
   SaveRelayConfigInput,
   SendMessageInput,
   SendMessageOutput,
   SetApiKeyInput,
+  SetMcpTokenInput,
   SetRelayTokenInput,
   SyncEvent,
   SyncStatusSnapshot,
+  ToggleDelegationRuleInput,
   WorkbenchSnapshot,
 } from "./protocol";
 
@@ -276,6 +288,7 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
           text: "收到，周三 15:00 评审 M1 桌面工作台与 Approval Gate 交互；我这边会提前把 SQLite 与三栏审批卡片的验收清单放到群里。",
         },
         editedPayload: null,
+        executionResult: null,
         rationale: "代表你向「产品研发协同群」外发消息，依据默认安全策略需你确认后投递 Outbox。",
         status: "pending",
         matchedRuleId: null,
@@ -290,6 +303,7 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
         actionType: "mcp_tool_call",
         targetSummary: "enterprise-docs-mcp / docs.create_note",
         payload: {
+          serverId: "mcp_docs",
           server: "enterprise-docs-mcp",
           tool: "docs.create_note",
           arguments: {
@@ -299,6 +313,7 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
           },
         },
         editedPayload: null,
+        executionResult: null,
         rationale:
           "该 MCP 工具会在企业文档库写入新页面，属于有副作用的外部工具调用，默认需要主人审批。",
         status: "pending",
@@ -340,19 +355,41 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
         id: "mcp_calendar",
         name: "calendar-mcp",
         transport: "stdio",
-        commandOrUrl: "npx -y @zenvio/mcp-calendar",
+        commandOrUrl: "npx",
+        args: ["-y", "@zenvio/mcp-calendar"],
         defaultToolPolicy: "read_only_auto",
         enabled: true,
         status: "configured",
+        tokenRef: null,
+        hasAuthToken: false,
+        tools: [
+          {
+            name: "calendar.free_slots",
+            description: "查询成员日历空闲时段（只读）",
+            inputSchema: { type: "object" },
+          },
+        ],
+        lastError: null,
       },
       {
         id: "mcp_docs",
         name: "enterprise-docs-mcp",
         transport: "http",
         commandOrUrl: "https://mcp.internal.zenvio.local/docs",
+        args: [],
         defaultToolPolicy: "require_approval",
         enabled: true,
         status: "configured",
+        tokenRef: "zenvio:keyring:mcp:mcp_docs",
+        hasAuthToken: false,
+        tools: [
+          {
+            name: "docs.create_note",
+            description: "在企业文档库创建协同页面（写操作，需审批）",
+            inputSchema: { type: "object" },
+          },
+        ],
+        lastError: null,
       },
     ],
     syncCursor: {
@@ -381,8 +418,10 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
         id: "a2a_sync_review",
         initiatorPrincipalId: "agent_lin",
         targetAgentId: "agent_chen",
+        conversationId: "conv_group_rnd",
         title: "与 静使 · 陈序 协调周三 M1 评审议程",
         status: "waiting_approval",
+        summary: "已起草群同步回复，等待主人确认发送。",
         approvalRequestId: "appr_seed_send_recap",
         createdAt: "2026-12-27T09:20:00Z",
         updatedAt: t3,
@@ -391,11 +430,39 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
         id: "a2a_digest_daily",
         initiatorPrincipalId: "agent_lin",
         targetAgentId: "agent_shen",
+        conversationId: "conv_agent_dm",
         title: "汇总跨群未读上下文并静默归档",
         status: "working",
+        summary: "持续静默整理跨群上下文，不打扰主人。",
         approvalRequestId: null,
         createdAt: "2026-12-27T09:05:00Z",
         updatedAt: t1,
+      },
+    ],
+    agentCards: [
+      {
+        agentId: "agent_lin",
+        name: "静使 · 林岚",
+        description: "企业工作区内本地个人静使，支持静默摘要、草拟与审批门禁协同",
+        capabilities: ["summarize", "draft_reply", "mcp_tools", "local_a2a_coordinate"],
+        protocolVersion: "0.1",
+        localOnly: true,
+      },
+      {
+        agentId: "agent_chen",
+        name: "静使 · 陈序",
+        description: "企业工作区内本地个人静使，支持静默摘要、草拟与审批门禁协同",
+        capabilities: ["schedule_coordinate", "context_digest", "local_a2a_delegate"],
+        protocolVersion: "0.1",
+        localOnly: true,
+      },
+      {
+        agentId: "agent_shen",
+        name: "静使 · 沈微",
+        description: "企业工作区内本地个人静使，支持静默摘要、草拟与审批门禁协同",
+        capabilities: ["schedule_coordinate", "context_digest", "local_a2a_delegate"],
+        protocolVersion: "0.1",
+        localOnly: true,
       },
     ],
   };
@@ -849,6 +916,8 @@ export class InMemoryWorkbenchBackend {
     }
 
     let emittedMessage: MessageEnvelope | null = null;
+    let toolOutput: Record<string, unknown> | null = null;
+
     if (
       (input.decision === "approve" || input.decision === "edit_and_send") &&
       existing.actionType === "send_message"
@@ -869,12 +938,380 @@ export class InMemoryWorkbenchBackend {
         });
         emittedMessage = sent.message;
       }
+    } else if (
+      (input.decision === "approve" || input.decision === "edit_and_send") &&
+      existing.actionType === "mcp_tool_call"
+    ) {
+      const effectivePayload = existing.editedPayload ?? existing.payload;
+      const toolLabel = typeof effectivePayload.tool === "string" ? effectivePayload.tool : "tool";
+      toolOutput = {
+        ok: true,
+        mode: "preview_mock",
+        tool: toolLabel,
+        content: [
+          {
+            type: "text",
+            text: `已批准并模拟执行 ${toolLabel}`,
+          },
+        ],
+      };
+      existing.status = "executed";
+      existing.executionResult = toolOutput;
+    }
+
+    for (const task of this.snapshot.activeTasks) {
+      if (task.approvalRequestId === existing.id) {
+        task.status = input.decision === "reject" ? "rejected" : "completed";
+        task.summary =
+          input.decision === "reject"
+            ? "主人已拒绝该协同审批请求。"
+            : "主人已批准并完成外发/执行。";
+        task.updatedAt = now;
+      }
     }
 
     return {
       approval: structuredClone(existing),
       createdRule: createdRule ? structuredClone(createdRule) : null,
       emittedMessage: emittedMessage ? structuredClone(emittedMessage) : null,
+      toolOutput: toolOutput ? structuredClone(toolOutput) : null,
+    };
+  }
+
+  toggleDelegationRule(input: ToggleDelegationRuleInput): DelegationRule {
+    const rule = this.snapshot.delegationRules.find((r) => r.id === input.ruleId);
+    if (!rule) {
+      throw new Error(`delegation rule ${input.ruleId} not found`);
+    }
+    rule.enabled = input.enabled;
+    rule.updatedAt = new Date().toISOString();
+    return structuredClone(rule);
+  }
+
+  deleteDelegationRule(input: DeleteDelegationRuleInput): void {
+    this.snapshot.delegationRules = this.snapshot.delegationRules.filter(
+      (r) => r.id !== input.ruleId,
+    );
+  }
+
+  saveMcpServer(input: SaveMcpServerInput): McpServerSummary {
+    const name = input.name.trim();
+    const commandOrUrl = input.commandOrUrl.trim();
+    if (!name || !commandOrUrl) {
+      throw new Error("MCP server name and commandOrUrl are required");
+    }
+    const id = input.id?.trim() || `mcp_local_${this.counter++}`;
+    const tokenRef = input.transport === "http" ? `zenvio:keyring:mcp:${id}` : null;
+    const existing = this.snapshot.mcpServers.find((s) => s.id === id);
+    const next: McpServerSummary = {
+      id,
+      name,
+      transport: input.transport,
+      commandOrUrl,
+      args: input.args,
+      defaultToolPolicy: input.defaultToolPolicy,
+      enabled: input.enabled,
+      status: input.enabled ? "configured" : "disabled",
+      tokenRef,
+      hasAuthToken: tokenRef ? this.secrets.has(tokenRef) : false,
+      tools: existing?.tools ?? [],
+      lastError: null,
+    };
+    if (existing) {
+      this.snapshot.mcpServers = this.snapshot.mcpServers.map((s) => (s.id === id ? next : s));
+    } else {
+      this.snapshot.mcpServers = [...this.snapshot.mcpServers, next];
+    }
+    return structuredClone(next);
+  }
+
+  deleteMcpServer(input: DeleteMcpServerInput): void {
+    const existing = this.snapshot.mcpServers.find((s) => s.id === input.serverId);
+    if (existing?.tokenRef) {
+      this.secrets.delete(existing.tokenRef);
+    }
+    this.snapshot.mcpServers = this.snapshot.mcpServers.filter((s) => s.id !== input.serverId);
+  }
+
+  setMcpToken(input: SetMcpTokenInput): McpServerSummary {
+    const server = this.snapshot.mcpServers.find((s) => s.id === input.serverId);
+    if (!server || !server.tokenRef) {
+      throw new Error("HTTP MCP server not found");
+    }
+    const trimmed = input.token.trim();
+    if (trimmed) {
+      this.secrets.set(server.tokenRef, trimmed);
+      server.hasAuthToken = true;
+    } else {
+      this.secrets.delete(server.tokenRef);
+      server.hasAuthToken = false;
+    }
+    return structuredClone(server);
+  }
+
+  deleteMcpToken(input: DeleteMcpTokenInput): McpServerSummary {
+    const server = this.snapshot.mcpServers.find((s) => s.id === input.serverId);
+    if (!server) {
+      throw new Error("MCP server not found");
+    }
+    if (server.tokenRef) {
+      this.secrets.delete(server.tokenRef);
+    }
+    server.hasAuthToken = false;
+    return structuredClone(server);
+  }
+
+  refreshMcpTools(serverId: string): McpServerSummary {
+    const server = this.snapshot.mcpServers.find((s) => s.id === serverId);
+    if (!server) {
+      throw new Error("MCP server not found");
+    }
+    server.status = "connected";
+    if (server.tools.length === 0) {
+      server.tools = [
+        {
+          name: `${server.name}.ping`,
+          description: "本地预览模式下模拟发现的 MCP 工具",
+          inputSchema: { type: "object" },
+        },
+      ];
+    }
+    return structuredClone(server);
+  }
+
+  private findMatchingAllowRule(
+    actionType: ApprovalRequest["actionType"],
+    targetSummary: string,
+    payload: Record<string, unknown>,
+  ): DelegationRule | undefined {
+    return this.snapshot.delegationRules.find((r) => {
+      if (!r.enabled || r.decision !== "allow" || r.actionType !== actionType) return false;
+      if (r.scope.targetSummary === targetSummary) return true;
+      if (
+        typeof r.scope.server === "string" &&
+        (payload.server === r.scope.server || payload.serverId === r.scope.server)
+      ) {
+        return !r.scope.tool || payload.tool === r.scope.tool;
+      }
+      return false;
+    });
+  }
+
+  callMcpTool(input: McpToolCallInput): ProposalOutcome {
+    const server = this.snapshot.mcpServers.find(
+      (s) => s.id === input.serverId || s.name === input.serverId,
+    );
+    if (!server) {
+      throw new Error(`MCP server ${input.serverId} not found`);
+    }
+    const targetSummary = `${server.name} / ${input.toolName}`;
+    const payload = {
+      serverId: server.id,
+      server: server.name,
+      tool: input.toolName,
+      arguments: input.arguments,
+    };
+    const now = new Date().toISOString();
+    const matched = this.findMatchingAllowRule("mcp_tool_call", targetSummary, payload);
+
+    if (matched) {
+      matched.hitCount += 1;
+      const toolOutput = {
+        ok: true,
+        autoApprovedBy: matched.name,
+        content: [{ type: "text", text: `规则自动放行并执行 ${targetSummary}` }],
+      };
+      const approval: ApprovalRequest = {
+        id: `appr_local_${this.counter++}`,
+        conversationId: input.conversationId,
+        messageId: null,
+        agentPrincipalId: this.snapshot.personalAgent.id,
+        actionType: "mcp_tool_call",
+        targetSummary,
+        payload,
+        editedPayload: null,
+        executionResult: toolOutput,
+        rationale: `${input.rationale ?? "调用 MCP 工具"}（命中委托规则：${matched.name}）`,
+        status: "executed",
+        matchedRuleId: matched.id,
+        decidedAt: now,
+        createdAt: now,
+      };
+      this.snapshot.approvals = [approval, ...this.snapshot.approvals];
+      return {
+        approval: structuredClone(approval),
+        autoApproved: true,
+        cardMessage: null,
+        emittedMessage: null,
+        toolOutput,
+      };
+    }
+
+    const apprId = `appr_local_${this.counter++}`;
+    const msgId = `msg_card_${this.counter++}`;
+    const cardMessage: MessageEnvelope = {
+      id: msgId,
+      clientMsgId: `cmsg_card_${this.counter++}`,
+      conversationId: input.conversationId,
+      senderPrincipalId: this.snapshot.personalAgent.id,
+      onBehalfOfHumanId: this.snapshot.currentHuman.id,
+      replyToMessageId: null,
+      msgType: "approval_card",
+      content: {
+        approvalId: apprId,
+        text: `请求审批（${targetSummary}）：${input.rationale ?? "调用外部 MCP 工具默认需要主人确认"}`,
+      },
+      serverSeq: null,
+      deliveryState: "delivered",
+      createdAt: now,
+    };
+    const approval: ApprovalRequest = {
+      id: apprId,
+      conversationId: input.conversationId,
+      messageId: msgId,
+      agentPrincipalId: this.snapshot.personalAgent.id,
+      actionType: "mcp_tool_call",
+      targetSummary,
+      payload,
+      editedPayload: null,
+      executionResult: null,
+      rationale: input.rationale ?? `调用 MCP 工具 ${targetSummary}，默认须经审批门禁确认。`,
+      status: "pending",
+      matchedRuleId: null,
+      decidedAt: null,
+      createdAt: now,
+    };
+    this.snapshot.approvals = [approval, ...this.snapshot.approvals];
+    const existing = this.snapshot.messagesByConversation[input.conversationId] ?? [];
+    this.snapshot.messagesByConversation[input.conversationId] = [...existing, cardMessage];
+    return {
+      approval: structuredClone(approval),
+      autoApproved: false,
+      cardMessage: structuredClone(cardMessage),
+      emittedMessage: null,
+      toolOutput: null,
+    };
+  }
+
+  delegateA2aTask(input: A2aDelegateInput): A2aDelegateOutput {
+    const conv = this.snapshot.conversations.find((c) => c.id === input.targetConversationId);
+    if (!conv) {
+      throw new Error(`conversation ${input.targetConversationId} not found`);
+    }
+    const now = new Date().toISOString();
+    const draftText =
+      input.draftText?.trim() ||
+      `【静使协同草稿】各位好，关于「${conv.title}」：${input.instruction.trim()}。如无异议，我们按该安排同步推进。`;
+    const payload = {
+      targetConversationId: conv.id,
+      targetAgentId: input.targetAgentId,
+      text: draftText,
+    };
+
+    const matched = this.findMatchingAllowRule("send_message", conv.title, payload);
+    const taskId = `a2a_local_${this.counter++}`;
+
+    if (matched) {
+      matched.hitCount += 1;
+      const sent = this.sendMessage({
+        conversationId: conv.id,
+        senderPrincipalId: this.snapshot.personalAgent.id,
+        text: draftText,
+        replyToMessageId: null,
+      });
+      const approval: ApprovalRequest = {
+        id: `appr_local_${this.counter++}`,
+        conversationId: conv.id,
+        messageId: null,
+        agentPrincipalId: this.snapshot.personalAgent.id,
+        actionType: "send_message",
+        targetSummary: conv.title,
+        payload,
+        editedPayload: null,
+        executionResult: null,
+        rationale: `命中委托规则「${matched.name}」，已自动外发协同消息`,
+        status: "executed",
+        matchedRuleId: matched.id,
+        decidedAt: now,
+        createdAt: now,
+      };
+      const task: A2aTask = {
+        id: taskId,
+        initiatorPrincipalId: this.snapshot.personalAgent.id,
+        targetAgentId: input.targetAgentId,
+        conversationId: conv.id,
+        title: `${conv.title} · ${input.instruction.trim().slice(0, 24)}`,
+        status: "completed",
+        summary: "命中委托白名单规则，已自动执行并写入 Outbox。",
+        approvalRequestId: approval.id,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.snapshot.approvals = [approval, ...this.snapshot.approvals];
+      this.snapshot.activeTasks = [task, ...this.snapshot.activeTasks];
+      return {
+        task: structuredClone(task),
+        approval: structuredClone(approval),
+        emittedMessage: sent.message,
+        autoApproved: true,
+      };
+    }
+
+    const apprId = `appr_local_${this.counter++}`;
+    const msgId = `msg_card_${this.counter++}`;
+    const cardMessage: MessageEnvelope = {
+      id: msgId,
+      clientMsgId: `cmsg_card_${this.counter++}`,
+      conversationId: conv.id,
+      senderPrincipalId: this.snapshot.personalAgent.id,
+      onBehalfOfHumanId: this.snapshot.currentHuman.id,
+      replyToMessageId: null,
+      msgType: "approval_card",
+      content: {
+        approvalId: apprId,
+        text: `静使已起草协同回复，等待你的审批确认后发送至「${conv.title}」。`,
+      },
+      serverSeq: null,
+      deliveryState: "delivered",
+      createdAt: now,
+    };
+    const approval: ApprovalRequest = {
+      id: apprId,
+      conversationId: conv.id,
+      messageId: msgId,
+      agentPrincipalId: this.snapshot.personalAgent.id,
+      actionType: "send_message",
+      targetSummary: conv.title,
+      payload,
+      editedPayload: null,
+      executionResult: null,
+      rationale: `响应你的协同委派（「${input.instruction.trim()}」），向「${conv.title}」外发前须经审批门禁确认。`,
+      status: "pending",
+      matchedRuleId: null,
+      decidedAt: null,
+      createdAt: now,
+    };
+    const task: A2aTask = {
+      id: taskId,
+      initiatorPrincipalId: this.snapshot.personalAgent.id,
+      targetAgentId: input.targetAgentId,
+      conversationId: conv.id,
+      title: `${conv.title} · ${input.instruction.trim().slice(0, 24)}`,
+      status: "waiting_approval",
+      summary: "协同草稿已就绪，等待主人审批确认后发送。",
+      approvalRequestId: apprId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.snapshot.approvals = [approval, ...this.snapshot.approvals];
+    this.snapshot.activeTasks = [task, ...this.snapshot.activeTasks];
+    const existing = this.snapshot.messagesByConversation[conv.id] ?? [];
+    this.snapshot.messagesByConversation[conv.id] = [...existing, cardMessage];
+    return {
+      task: structuredClone(task),
+      approval: structuredClone(approval),
+      emittedMessage: null,
+      autoApproved: false,
     };
   }
 }
@@ -988,12 +1425,78 @@ export async function decideApproval(
   return fallbackBackend.decideApproval(input);
 }
 
+export async function toggleDelegationRule(
+  input: ToggleDelegationRuleInput,
+): Promise<DelegationRule> {
+  if (isTauriRuntime()) {
+    return invoke<DelegationRule>("delegation_rule_toggle", { input });
+  }
+  return fallbackBackend.toggleDelegationRule(input);
+}
+
+export async function deleteDelegationRule(input: DeleteDelegationRuleInput): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("delegation_rule_delete", { input });
+  }
+  fallbackBackend.deleteDelegationRule(input);
+}
+
+export async function saveMcpServer(input: SaveMcpServerInput): Promise<McpServerSummary> {
+  if (isTauriRuntime()) {
+    return invoke<McpServerSummary>("mcp_server_save", { input });
+  }
+  return fallbackBackend.saveMcpServer(input);
+}
+
+export async function deleteMcpServer(input: DeleteMcpServerInput): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("mcp_server_delete", { input });
+  }
+  fallbackBackend.deleteMcpServer(input);
+}
+
+export async function setMcpToken(input: SetMcpTokenInput): Promise<McpServerSummary> {
+  if (isTauriRuntime()) {
+    return invoke<McpServerSummary>("mcp_token_set", { input });
+  }
+  return fallbackBackend.setMcpToken(input);
+}
+
+export async function deleteMcpToken(input: DeleteMcpTokenInput): Promise<McpServerSummary> {
+  if (isTauriRuntime()) {
+    return invoke<McpServerSummary>("mcp_token_delete", { input });
+  }
+  return fallbackBackend.deleteMcpToken(input);
+}
+
+export async function refreshMcpTools(serverId: string): Promise<McpServerSummary> {
+  if (isTauriRuntime()) {
+    return invoke<McpServerSummary>("mcp_tools_refresh", { serverId });
+  }
+  return fallbackBackend.refreshMcpTools(serverId);
+}
+
+export async function callMcpTool(input: McpToolCallInput): Promise<ProposalOutcome> {
+  if (isTauriRuntime()) {
+    return invoke<ProposalOutcome>("mcp_tool_call", { input });
+  }
+  return fallbackBackend.callMcpTool(input);
+}
+
+export async function delegateA2aTask(input: A2aDelegateInput): Promise<A2aDelegateOutput> {
+  if (isTauriRuntime()) {
+    return invoke<A2aDelegateOutput>("a2a_task_delegate", { input });
+  }
+  return fallbackBackend.delegateA2aTask(input);
+}
+
 export async function subscribeWorkbenchEvents(handlers: {
   onMessageReceived: (message: MessageEnvelope) => void;
   onConversationUpdated: (conversation: Conversation) => void;
   onApprovalUpdated: (approval: ApprovalRequest) => void;
   onAgentStream: (event: AgentStreamEvent) => void;
   onSyncStatus: (status: SyncStatusSnapshot) => void;
+  onA2aTaskUpdated?: (task: A2aTask) => void;
   onSyncEvent?: (event: SyncEvent) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) {
@@ -1031,6 +1534,14 @@ export async function subscribeWorkbenchEvents(handlers: {
       handlers.onSyncStatus(event.payload);
     }),
   );
+  if (handlers.onA2aTaskUpdated) {
+    const cb = handlers.onA2aTaskUpdated;
+    unlisteners.push(
+      await listen<A2aTask>("zenvio://a2a/task", (event) => {
+        cb(event.payload);
+      }),
+    );
+  }
   if (handlers.onSyncEvent) {
     const cb = handlers.onSyncEvent;
     unlisteners.push(

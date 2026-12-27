@@ -6,37 +6,52 @@ import { ModelSettingsDialog } from "@/components/workbench/ModelSettingsDialog"
 import { NewConversationDialog } from "@/components/workbench/NewConversationDialog";
 import { RightPanel } from "@/components/workbench/RightPanel";
 import type {
+  A2aTask,
   AgentStreamEvent,
   ApprovalDecisionInput,
   ApprovalRequest,
   Conversation,
   CreateConversationInput,
   DeleteApiKeyInput,
+  DeleteMcpServerInput,
+  DeleteMcpTokenInput,
+  McpServerSummary,
   MessageEnvelope,
   Principal,
   SaveAgentConfigInput,
+  SaveMcpServerInput,
   SaveRelayConfigInput,
   SetApiKeyInput,
+  SetMcpTokenInput,
   SetRelayTokenInput,
   SyncStatusSnapshot,
   WorkbenchSnapshot,
 } from "@/lib/protocol";
 import {
   bootstrapWorkbench,
+  callMcpTool,
   cancelAgentChat,
   connectSync,
   createConversation,
   decideApproval,
+  delegateA2aTask,
   deleteAgentApiKey,
+  deleteDelegationRule,
+  deleteMcpServer,
+  deleteMcpToken,
   deleteRelayToken,
   disconnectSync,
+  refreshMcpTools,
   saveAgentConfig,
+  saveMcpServer,
   saveRelayConfig,
   sendAgentChat,
   sendMessage,
   setAgentApiKey,
+  setMcpToken,
   setRelayToken,
   subscribeWorkbenchEvents,
+  toggleDelegationRule,
   triggerSync,
 } from "@/lib/tauri";
 
@@ -81,11 +96,31 @@ function upsertApproval(list: ApprovalRequest[], updated: ApprovalRequest): Appr
   return next;
 }
 
+function upsertTask(list: A2aTask[], updated: A2aTask): A2aTask[] {
+  const idx = list.findIndex((item) => item.id === updated.id);
+  if (idx === -1) {
+    return [updated, ...list];
+  }
+  const next = [...list];
+  next[idx] = updated;
+  return next;
+}
+
+function upsertMcpServer(list: McpServerSummary[], updated: McpServerSummary): McpServerSummary[] {
+  const idx = list.findIndex((s) => s.id === updated.id);
+  if (idx === -1) {
+    return [...list, updated];
+  }
+  const next = [...list];
+  next[idx] = updated;
+  return next;
+}
+
 export function App() {
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshot | null>(null);
   const [activeConversationId, setActiveConversationId] = useState<string>("");
   const [activeStream, setActiveStream] = useState<ActiveStreamState | null>(null);
-  const [settingsTab, setSettingsTab] = useState<"model" | "relay" | null>(null);
+  const [settingsTab, setSettingsTab] = useState<"model" | "relay" | "mcp" | null>(null);
   const [newConvOpen, setNewConvOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -193,6 +228,15 @@ export function App() {
           },
           onAgentStream: handleAgentStreamEvent,
           onSyncStatus: applySyncStatus,
+          onA2aTaskUpdated: (task) => {
+            setSnapshot((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                activeTasks: upsertTask(prev.activeTasks, task),
+              };
+            });
+          },
         });
       } catch (err) {
         if (!active) return;
@@ -267,6 +311,32 @@ export function App() {
     [snapshot, activeConversation],
   );
 
+  const handleAgentDraftAssist = useCallback(
+    async (instruction: string) => {
+      if (!snapshot || !activeConversation) return;
+      const peerAgent =
+        activeConversation.memberIds.find(
+          (id) => id.startsWith("agent_") && id !== snapshot.personalAgent.id,
+        ) ?? snapshot.personalAgent.id;
+      const delegated = await delegateA2aTask({
+        targetConversationId: activeConversation.id,
+        targetAgentId: peerAgent,
+        instruction,
+      });
+      const fresh = await bootstrapWorkbench();
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...fresh,
+              syncStatus: prev.syncStatus,
+              activeTasks: upsertTask(fresh.activeTasks, delegated.task),
+            }
+          : fresh,
+      );
+    },
+    [snapshot, activeConversation],
+  );
+
   const handleCreateConversation = useCallback(async (input: CreateConversationInput) => {
     const conv = await createConversation(input);
     setSnapshot((prev) => {
@@ -330,7 +400,6 @@ export function App() {
   const handleTriggerSync = useCallback(async () => {
     const status = await triggerSync();
     applySyncStatus(status);
-    // Refresh snapshot messages in non-Tauri mode so deliveryState reflects synced status
     const fresh = await bootstrapWorkbench();
     setSnapshot((prev) =>
       prev
@@ -352,10 +421,24 @@ export function App() {
       const nextRules = output.createdRule
         ? [output.createdRule, ...prev.delegationRules]
         : prev.delegationRules;
+      const nextTasks = prev.activeTasks.map((task) =>
+        task.approvalRequestId === output.approval.id
+          ? {
+              ...task,
+              status:
+                input.decision === "reject"
+                  ? ("rejected" as const)
+                  : output.approval.status === "failed"
+                    ? ("failed" as const)
+                    : ("completed" as const),
+            }
+          : task,
+      );
       return {
         ...prev,
         approvals: upsertApproval(prev.approvals, output.approval),
         delegationRules: nextRules,
+        activeTasks: nextTasks,
         messagesByConversation: nextMessages,
         outboxPendingCount: output.emittedMessage
           ? prev.outboxPendingCount + 1
@@ -363,6 +446,94 @@ export function App() {
       };
     });
   }, []);
+
+  const handleToggleRule = useCallback(async (ruleId: string, enabled: boolean) => {
+    const updated = await toggleDelegationRule({ ruleId, enabled });
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            delegationRules: prev.delegationRules.map((r) => (r.id === ruleId ? updated : r)),
+          }
+        : prev,
+    );
+  }, []);
+
+  const handleDeleteRule = useCallback(async (ruleId: string) => {
+    await deleteDelegationRule({ ruleId });
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            delegationRules: prev.delegationRules.filter((r) => r.id !== ruleId),
+          }
+        : prev,
+    );
+  }, []);
+
+  const handleSaveMcpServer = useCallback(async (input: SaveMcpServerInput) => {
+    const saved = await saveMcpServer(input);
+    setSnapshot((prev) =>
+      prev ? { ...prev, mcpServers: upsertMcpServer(prev.mcpServers, saved) } : prev,
+    );
+  }, []);
+
+  const handleDeleteMcpServer = useCallback(async (input: DeleteMcpServerInput) => {
+    await deleteMcpServer(input);
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            mcpServers: prev.mcpServers.filter((s) => s.id !== input.serverId),
+          }
+        : prev,
+    );
+  }, []);
+
+  const handleSetMcpToken = useCallback(async (input: SetMcpTokenInput) => {
+    const updated = await setMcpToken(input);
+    setSnapshot((prev) =>
+      prev ? { ...prev, mcpServers: upsertMcpServer(prev.mcpServers, updated) } : prev,
+    );
+  }, []);
+
+  const handleDeleteMcpToken = useCallback(async (input: DeleteMcpTokenInput) => {
+    const updated = await deleteMcpToken(input);
+    setSnapshot((prev) =>
+      prev ? { ...prev, mcpServers: upsertMcpServer(prev.mcpServers, updated) } : prev,
+    );
+  }, []);
+
+  const handleRefreshMcpTools = useCallback(async (serverId: string) => {
+    const refreshed = await refreshMcpTools(serverId);
+    setSnapshot((prev) =>
+      prev ? { ...prev, mcpServers: upsertMcpServer(prev.mcpServers, refreshed) } : prev,
+    );
+  }, []);
+
+  const handleInvokeMcpTool = useCallback(
+    async (serverId: string, toolName: string) => {
+      if (!activeConversationId) return;
+      const outcome = await callMcpTool({
+        serverId,
+        toolName,
+        arguments: {},
+        conversationId: activeConversationId,
+      });
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const nextMessages = outcome.cardMessage
+          ? upsertMessage(prev.messagesByConversation, outcome.cardMessage)
+          : prev.messagesByConversation;
+        return {
+          ...prev,
+          approvals: upsertApproval(prev.approvals, outcome.approval),
+          messagesByConversation: nextMessages,
+        };
+      });
+    },
+    [activeConversationId],
+  );
 
   if (error) {
     return (
@@ -414,6 +585,7 @@ export function App() {
           onDismissStreamError={() => setActiveStream(null)}
           onOpenSettings={(tab = "model") => setSettingsTab(tab)}
           onDecideApproval={handleDecideApproval}
+          onAgentDraftAssist={handleAgentDraftAssist}
         />
         <RightPanel
           personalAgent={snapshot.personalAgent}
@@ -422,19 +594,25 @@ export function App() {
           agentConfig={snapshot.agentConfig}
           mcpServers={snapshot.mcpServers}
           activeTasks={snapshot.activeTasks}
+          agentCards={snapshot.agentCards}
           onDecideApproval={handleDecideApproval}
-          onOpenSettings={() => setSettingsTab("model")}
+          onToggleRule={handleToggleRule}
+          onDeleteRule={handleDeleteRule}
+          onRefreshMcpTools={handleRefreshMcpTools}
+          onInvokeMcpTool={handleInvokeMcpTool}
+          onOpenSettings={(tab = "model") => setSettingsTab(tab)}
         />
       </div>
 
       {settingsTab && (
         <ModelSettingsDialog
-          key={`${settingsTab}-${snapshot.agentConfig?.updatedAt ?? "m"}-${snapshot.relayConfig.updatedAt}`}
+          key={`${settingsTab}-${snapshot.agentConfig?.updatedAt ?? "m"}-${snapshot.relayConfig.updatedAt}-${snapshot.mcpServers.length}`}
           open
           initialTab={settingsTab}
           config={snapshot.agentConfig}
           relayConfig={snapshot.relayConfig}
           syncStatus={snapshot.syncStatus}
+          mcpServers={snapshot.mcpServers}
           principalId={snapshot.personalAgent.id}
           onClose={() => setSettingsTab(null)}
           onSaveConfig={handleSaveConfig}
@@ -446,6 +624,11 @@ export function App() {
           onConnectSync={handleConnectSync}
           onDisconnectSync={handleDisconnectSync}
           onTriggerSync={handleTriggerSync}
+          onSaveMcpServer={handleSaveMcpServer}
+          onDeleteMcpServer={handleDeleteMcpServer}
+          onSetMcpToken={handleSetMcpToken}
+          onDeleteMcpToken={handleDeleteMcpToken}
+          onRefreshMcpTools={handleRefreshMcpTools}
         />
       )}
 

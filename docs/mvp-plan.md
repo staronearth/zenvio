@@ -13,7 +13,7 @@
 | **M1** | Cargo Workspace + SQLite 本地存储 + 三栏 UI 骨架              | **已完成** | 单仓 Cargo Workspace、`zenvio-protocol`、`zenvio-server` 骨架、SQLite 迁移与仓储层、Tailwind CSS v4 + shadcn/ui 三栏工作台 |
 | **M2** | 个人 Agent 对话闭环 + LLM Provider + OS Keyring               | **已完成** | `LlmProvider`（OpenAI-compatible / Anthropic SSE 流式）、OS Keyring `SecretStore`、个人静使流式对话与模型设置弹窗          |
 | **M3** | 轻量中继同步服务 + WebSocket/REST 同步 + 联系人与群组         | **已完成** | `zenvio-server`（SQLite + Token 鉴权 + WS 扇出 + REST）、桌面端 `SyncEngine` + Outbox 重放、新建单聊/群聊与同步设置 UI     |
-| **M4** | 多 Agent 协同 + 审批门禁/规则委托 + MCP 工具接入 + 端到端验证 | 待开始     | Approval Gate + 委托规则引擎、双向同步审批卡片、MCP（stdio / HTTP）桥接、A2A 本地协同与 E2E 验收                           |
+| **M4** | 多 Agent 协同 + 审批门禁/规则委托 + MCP 工具接入 + 端到端验证 | **已完成** | Approval Gate + 委托规则引擎、双向同步审批卡片与执行结果、MCP（stdio / HTTP）桥接、A2A 本地协同与 E2E 验收                 |
 
 ---
 
@@ -98,7 +98,7 @@
 
 ---
 
-### M4：多 Agent 协同 + 审批门禁/规则委托 + MCP 工具接入 + 端到端验证
+### M4：多 Agent 协同 + 审批门禁/规则委托 + MCP 工具接入 + 端到端验证（已完成）
 
 - **目标**：交付 Zenvio 差异化核心能力——可控的多 Agent 协同、内嵌与右栏联动的结构化审批体验、MCP 工具扩展，完成 v0.1 端到端验收。
 - **核心范围**：
@@ -115,10 +115,11 @@
   4. **A2A 抽象与本地/工作区内多 Agent 协同**：
      - 基于 `zenvio-protocol` 的 A2A 任务抽象，实现“主人委托静使 -> 静使起草/协同同事或其静使 -> 经过审批门禁确认发送 -> 汇总结果回传主人”的完整闭环。
 - **关键文件 / Crate**：
-  - `src-tauri/src/approval/{gate.rs,rules.rs}`
-  - `src-tauri/src/mcp/{manager.rs,stdio.rs,http.rs}`
+  - `src-tauri/src/approval/mod.rs`、`src-tauri/src/db/mod.rs`
+  - `src-tauri/src/mcp/mod.rs`
   - `src-tauri/src/agent/a2a.rs`
-  - `src/features/approvals/*`、`src/features/mcp/*`
+  - `src/components/workbench/{ApprovalCard.tsx,RightPanel.tsx,CenterStream.tsx,ModelSettingsDialog.tsx}`
+- **v0.1 MVP 验收结论**：M0–M4 全部里程碑均已交付并通过零警告全量自动化验证（Rust 工作区 24/24 测试 + 前端 Vitest 9/9 测试 + `vp check` + `vp build`），覆盖双实体模型、Local-First SQLite + Outbox、WS/REST 增量同步、OS Keyring 密钥隔离、OpenAI/Anthropic 流式对话、Approval Gate 规则放权/撤销、MCP stdio/HTTP 与本地 A2A 协同闭环。
 - **出口标准与验证命令**：
   - `cargo test --workspace`（含审批状态机、规则匹配优先级、MCP 工具调用拦截与 A2A 任务流转测试）通过。
   - `npm run check`、`npx vp test --run`、`npm run build` 通过。

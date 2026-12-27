@@ -1,6 +1,8 @@
 pub mod agent;
+pub mod approval;
 pub mod commands;
 pub mod db;
+pub mod mcp;
 pub mod secrets;
 pub mod sync;
 
@@ -11,6 +13,7 @@ use tauri::{Emitter, Manager};
 use crate::agent::runtime::AgentTurnManager;
 use crate::commands::AppServices;
 use crate::db::Database;
+use crate::mcp::McpManager;
 use crate::secrets::OsKeyringSecretStore;
 use crate::sync::{SyncEngine, SyncNotification};
 
@@ -69,6 +72,7 @@ pub fn run() {
                 secrets,
                 turns: Arc::new(AgentTurnManager::new()),
                 sync,
+                mcp: Arc::new(McpManager::new()),
             });
             Ok(())
         })
@@ -81,6 +85,19 @@ pub fn run() {
             commands::approval_list,
             commands::message_send,
             commands::approval_decide,
+            commands::delegation_rule_list,
+            commands::delegation_rule_toggle,
+            commands::delegation_rule_delete,
+            commands::mcp_server_list,
+            commands::mcp_server_save,
+            commands::mcp_server_delete,
+            commands::mcp_token_set,
+            commands::mcp_token_delete,
+            commands::mcp_tools_refresh,
+            commands::mcp_tool_call,
+            commands::a2a_cards_list,
+            commands::a2a_tasks_list,
+            commands::a2a_task_delegate,
             commands::agent_config_get,
             commands::agent_config_save,
             commands::agent_api_key_set,

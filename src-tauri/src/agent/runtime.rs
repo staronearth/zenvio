@@ -54,6 +54,7 @@ impl AgentTurnManager {
 pub async fn execute_personal_agent_turn<F>(
     db: Arc<Database>,
     secret_store: Arc<dyn SecretStore>,
+    mcp_tools_context: Option<String>,
     turn_id: String,
     conversation_id: String,
     agent_principal_id: String,
@@ -94,10 +95,17 @@ where
         .map_err(|err| LlmError::Network(err.to_string()))?;
 
     let mut llm_messages = Vec::new();
-    if !config.system_prompt.trim().is_empty() {
+    let mut system_prompt = config.system_prompt.trim().to_string();
+    if let Some(tools_hint) = mcp_tools_context.filter(|s| !s.trim().is_empty()) {
+        if !system_prompt.is_empty() {
+            system_prompt.push_str("\n\n");
+        }
+        system_prompt.push_str(&tools_hint);
+    }
+    if !system_prompt.is_empty() {
         llm_messages.push(LlmMessage {
             role: LlmRole::System,
-            content: config.system_prompt.clone(),
+            content: system_prompt,
         });
     }
 
@@ -317,6 +325,7 @@ mod tests {
         let reply = execute_personal_agent_turn(
             Arc::clone(&db),
             secrets.clone(),
+            None,
             "turn_openai_1".to_string(),
             "conv_agent_dm".to_string(),
             "agent_lin".to_string(),
@@ -427,6 +436,7 @@ mod tests {
         let reply = execute_personal_agent_turn(
             Arc::clone(&db),
             secrets,
+            None,
             "turn_ant_1".to_string(),
             "conv_agent_dm".to_string(),
             "agent_lin".to_string(),
@@ -459,6 +469,7 @@ mod tests {
         let missing = execute_personal_agent_turn(
             Arc::clone(&db),
             secrets.clone(),
+            None,
             "turn_missing".to_string(),
             "conv_agent_dm".to_string(),
             "agent_lin".to_string(),
@@ -506,6 +517,7 @@ mod tests {
         let err = execute_personal_agent_turn(
             Arc::clone(&db),
             secrets,
+            None,
             "turn_401".to_string(),
             "conv_agent_dm".to_string(),
             "agent_lin".to_string(),
@@ -580,6 +592,7 @@ mod tests {
         let result = execute_personal_agent_turn(
             db,
             secrets,
+            None,
             "turn_cancel_1".to_string(),
             "conv_agent_dm".to_string(),
             "agent_lin".to_string(),

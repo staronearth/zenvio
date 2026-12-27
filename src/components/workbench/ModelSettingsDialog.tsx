@@ -2,11 +2,14 @@ import {
   Check,
   KeyRound,
   Plug,
+  Plus,
   RefreshCw,
   Server,
   ShieldCheck,
+  Terminal,
   Trash2,
   Unplug,
+  Wrench,
   X,
 } from "lucide-react";
 import { useState } from "react";
@@ -19,11 +22,18 @@ import { Textarea } from "@/components/ui/textarea";
 import type {
   AgentConfigSummary,
   DeleteApiKeyInput,
+  DeleteMcpServerInput,
+  DeleteMcpTokenInput,
   LlmProviderKind,
+  McpServerSummary,
+  McpToolPolicy,
+  McpTransport,
   RelayConfigSummary,
   SaveAgentConfigInput,
+  SaveMcpServerInput,
   SaveRelayConfigInput,
   SetApiKeyInput,
+  SetMcpTokenInput,
   SetRelayTokenInput,
   SyncStatusSnapshot,
 } from "@/lib/protocol";
@@ -31,10 +41,11 @@ import { cn } from "@/lib/utils";
 
 interface ModelSettingsDialogProps {
   open: boolean;
-  initialTab?: "model" | "relay";
+  initialTab?: "model" | "relay" | "mcp";
   config: AgentConfigSummary | null;
   relayConfig: RelayConfigSummary;
   syncStatus: SyncStatusSnapshot;
+  mcpServers: McpServerSummary[];
   principalId: string;
   onClose: () => void;
   onSaveConfig: (input: SaveAgentConfigInput) => Promise<void>;
@@ -46,6 +57,11 @@ interface ModelSettingsDialogProps {
   onConnectSync: () => Promise<void>;
   onDisconnectSync: () => Promise<void>;
   onTriggerSync: () => Promise<void>;
+  onSaveMcpServer: (input: SaveMcpServerInput) => Promise<void>;
+  onDeleteMcpServer: (input: DeleteMcpServerInput) => Promise<void>;
+  onSetMcpToken: (input: SetMcpTokenInput) => Promise<void>;
+  onDeleteMcpToken: (input: DeleteMcpTokenInput) => Promise<void>;
+  onRefreshMcpTools: (serverId: string) => Promise<void>;
 }
 
 const providerDefaults: Record<LlmProviderKind, { baseUrl: string; modelName: string }> = {
@@ -76,6 +92,7 @@ export function ModelSettingsDialog({
   config,
   relayConfig,
   syncStatus,
+  mcpServers,
   principalId,
   onClose,
   onSaveConfig,
@@ -87,8 +104,13 @@ export function ModelSettingsDialog({
   onConnectSync,
   onDisconnectSync,
   onTriggerSync,
+  onSaveMcpServer,
+  onDeleteMcpServer,
+  onSetMcpToken,
+  onDeleteMcpToken,
+  onRefreshMcpTools,
 }: ModelSettingsDialogProps) {
-  const [tab, setTab] = useState<"model" | "relay">(initialTab);
+  const [tab, setTab] = useState<"model" | "relay" | "mcp">(initialTab);
   const [providerKind, setProviderKind] = useState<LlmProviderKind>(
     config?.providerKind ?? "openai_compatible",
   );
@@ -109,6 +131,15 @@ export function ModelSettingsDialog({
   const [relayTokenDraft, setRelayTokenDraft] = useState("");
   const [savingRelay, setSavingRelay] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
+
+  // MCP add form state
+  const [mcpName, setMcpName] = useState("");
+  const [mcpTransport, setMcpTransport] = useState<McpTransport>("stdio");
+  const [mcpCommandOrUrl, setMcpCommandOrUrl] = useState("");
+  const [mcpArgsText, setMcpArgsText] = useState("");
+  const [mcpPolicy, setMcpPolicy] = useState<McpToolPolicy>("require_approval");
+  const [mcpTokenDrafts, setMcpTokenDrafts] = useState<Record<string, string>>({});
+  const [mcpBusy, setMcpBusy] = useState(false);
 
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
@@ -260,6 +291,50 @@ export function ModelSettingsDialog({
     }
   };
 
+  const handleAddMcp = async () => {
+    if (!mcpName.trim() || !mcpCommandOrUrl.trim()) return;
+    setMcpBusy(true);
+    setFeedback(null);
+    try {
+      const args = mcpArgsText.trim().split(/\s+/).filter(Boolean);
+      await onSaveMcpServer({
+        name: mcpName.trim(),
+        transport: mcpTransport,
+        commandOrUrl: mcpCommandOrUrl.trim(),
+        args: mcpTransport === "stdio" ? args : [],
+        defaultToolPolicy: mcpPolicy,
+        enabled: true,
+      });
+      setMcpName("");
+      setMcpCommandOrUrl("");
+      setMcpArgsText("");
+      setFeedback({ kind: "ok", text: "已保存 MCP 服务配置。" });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const runMcpAction = async (fn: () => Promise<void>, okText: string) => {
+    setMcpBusy(true);
+    setFeedback(null);
+    try {
+      await fn();
+      setFeedback({ kind: "ok", text: okText });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/30 p-4 backdrop-blur-[1px]"
@@ -267,13 +342,13 @@ export function ModelSettingsDialog({
       aria-modal="true"
       aria-label="Zenvio 工作台设置"
     >
-      <div className="w-full max-w-lg rounded-2xl border border-border bg-card shadow-lg">
+      <div className="w-full max-w-xl rounded-2xl border border-border bg-card shadow-lg">
         {/* Header */}
         <div className="flex items-center justify-between px-5 pt-4 pb-3">
           <div>
             <h2 className="text-sm font-semibold text-foreground">工作台设置</h2>
             <p className="mt-0.5 text-[11px] text-muted-foreground">
-              管理个人静使模型配置、中继同步服务与系统钥匙串凭据
+              管理个人静使模型、中继同步服务、MCP 工具与系统钥匙串凭据
             </p>
           </div>
           <Button type="button" variant="ghost" size="icon" onClick={onClose} aria-label="关闭">
@@ -283,7 +358,7 @@ export function ModelSettingsDialog({
 
         {/* Settings Tabs */}
         <div className="px-5 pb-3">
-          <div className="grid grid-cols-2 rounded-lg bg-muted p-0.5 text-xs">
+          <div className="grid grid-cols-3 rounded-lg bg-muted p-0.5 text-xs">
             <button
               type="button"
               onClick={() => {
@@ -316,13 +391,29 @@ export function ModelSettingsDialog({
               <Server className="size-3.5" />
               中继与同步
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab("mcp");
+                setFeedback(null);
+              }}
+              className={cn(
+                "flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition-colors cursor-pointer",
+                tab === "mcp"
+                  ? "bg-card text-foreground shadow-2xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Wrench className="size-3.5" />
+              MCP 工具
+            </button>
           </div>
         </div>
 
         <Separator />
 
         <div className="max-h-[72vh] space-y-4 overflow-y-auto px-5 py-4">
-          {tab === "model" ? (
+          {tab === "model" && (
             <>
               <div className="space-y-1.5">
                 <span className="text-xs font-medium text-foreground">模型协议</span>
@@ -475,9 +566,10 @@ export function ModelSettingsDialog({
                 </p>
               </div>
             </>
-          ) : (
+          )}
+
+          {tab === "relay" && (
             <>
-              {/* Live Sync Status Summary */}
               <div className="rounded-xl border border-border bg-muted/30 p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-foreground">当前同步状态</span>
@@ -542,7 +634,6 @@ export function ModelSettingsDialog({
                 </div>
               </div>
 
-              {/* Relay URL */}
               <div className="space-y-2.5">
                 <label className="block space-y-1">
                   <span className="text-[11px] font-medium text-muted-foreground">
@@ -579,7 +670,6 @@ export function ModelSettingsDialog({
 
               <Separator />
 
-              {/* Workspace Token in OS Keyring */}
               <div className="space-y-2.5 rounded-xl border border-border bg-muted/30 p-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
@@ -632,6 +722,200 @@ export function ModelSettingsDialog({
                   <span className="font-mono text-foreground/80">{relayConfig.tokenRef}</span>
                   。Token 仅用于 REST / WebSocket Bearer 鉴权，绝不写入 SQLite 或日志。
                 </p>
+              </div>
+            </>
+          )}
+
+          {tab === "mcp" && (
+            <>
+              {/* Add MCP Server Form */}
+              <div className="space-y-3 rounded-xl border border-border bg-muted/30 p-3.5">
+                <div className="text-xs font-semibold text-foreground">新增 MCP 服务</div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <Input
+                    value={mcpName}
+                    onChange={(e) => setMcpName(e.target.value)}
+                    placeholder="服务名称（如 github-mcp）"
+                  />
+                  <div className="grid grid-cols-2 rounded-lg bg-muted p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setMcpTransport("stdio")}
+                      className={cn(
+                        "rounded-md py-1 font-medium cursor-pointer",
+                        mcpTransport === "stdio"
+                          ? "bg-card text-foreground shadow-2xs"
+                          : "text-muted-foreground",
+                      )}
+                    >
+                      stdio
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMcpTransport("http")}
+                      className={cn(
+                        "rounded-md py-1 font-medium cursor-pointer",
+                        mcpTransport === "http"
+                          ? "bg-card text-foreground shadow-2xs"
+                          : "text-muted-foreground",
+                      )}
+                    >
+                      HTTP
+                    </button>
+                  </div>
+                </div>
+
+                <Input
+                  value={mcpCommandOrUrl}
+                  onChange={(e) => setMcpCommandOrUrl(e.target.value)}
+                  placeholder={
+                    mcpTransport === "stdio"
+                      ? "启动命令（如 npx 或 node）"
+                      : "HTTP JSON-RPC 端点（如 https://mcp.internal/rpc）"
+                  }
+                />
+
+                {mcpTransport === "stdio" && (
+                  <Input
+                    value={mcpArgsText}
+                    onChange={(e) => setMcpArgsText(e.target.value)}
+                    placeholder="命令参数（空格分隔，如 -y @modelcontextprotocol/server-filesystem .）"
+                  />
+                )}
+
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <span className="text-muted-foreground">默认策略：</span>
+                    <select
+                      value={mcpPolicy}
+                      onChange={(e) => setMcpPolicy(e.target.value as McpToolPolicy)}
+                      className="rounded-md border border-input bg-card px-2 py-1 text-[11px] text-foreground"
+                    >
+                      <option value="require_approval">默认需审批</option>
+                      <option value="read_only_auto">只读自动放行</option>
+                    </select>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={mcpBusy || !mcpName.trim() || !mcpCommandOrUrl.trim()}
+                    onClick={() => void handleAddMcp()}
+                  >
+                    <Plus />
+                    添加服务
+                  </Button>
+                </div>
+              </div>
+
+              {/* Existing MCP Servers */}
+              <div className="space-y-2.5">
+                {mcpServers.map((server) => (
+                  <div
+                    key={server.id}
+                    className="rounded-xl border border-border bg-card p-3 space-y-2 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                        <Terminal className="size-3.5 text-slate-600" />
+                        <span>{server.name}</span>
+                        <Badge variant="outline" className="uppercase text-[10px]">
+                          {server.transport}
+                        </Badge>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={mcpBusy}
+                          onClick={() =>
+                            void runMcpAction(
+                              () => onRefreshMcpTools(server.id),
+                              `已刷新 ${server.name} 工具列表。`,
+                            )
+                          }
+                        >
+                          <RefreshCw className="size-3" />
+                          刷新
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={mcpBusy}
+                          onClick={() =>
+                            void runMcpAction(
+                              () => onDeleteMcpServer({ serverId: server.id }),
+                              `已移除 MCP 服务 ${server.name}。`,
+                            )
+                          }
+                          className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                      {server.commandOrUrl}
+                      {server.args.length > 0 ? ` ${server.args.join(" ")}` : ""}
+                    </div>
+
+                    {server.transport === "http" && (
+                      <div className="flex items-center gap-2 pt-1">
+                        <Input
+                          type="password"
+                          autoComplete="off"
+                          value={mcpTokenDrafts[server.id] ?? ""}
+                          onChange={(e) =>
+                            setMcpTokenDrafts((prev) => ({
+                              ...prev,
+                              [server.id]: e.target.value,
+                            }))
+                          }
+                          placeholder={
+                            server.hasAuthToken
+                              ? "HTTP Token 已存于 OS Keyring（输入新值覆盖）"
+                              : "可选 HTTP Bearer Token（存入 OS Keyring）"
+                          }
+                          className="h-7 text-[11px]"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={mcpBusy || !(mcpTokenDrafts[server.id] ?? "").trim()}
+                          onClick={() =>
+                            void runMcpAction(async () => {
+                              await onSetMcpToken({
+                                serverId: server.id,
+                                token: (mcpTokenDrafts[server.id] ?? "").trim(),
+                              });
+                              setMcpTokenDrafts((prev) => ({ ...prev, [server.id]: "" }));
+                            }, `已将 ${server.name} HTTP Token 写入 OS Keyring。`)
+                          }
+                        >
+                          存密钥
+                        </Button>
+                        {server.hasAuthToken && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={mcpBusy}
+                            onClick={() =>
+                              void runMcpAction(
+                                () => onDeleteMcpToken({ serverId: server.id }),
+                                `已清除 ${server.name} HTTP Token。`,
+                              )
+                            }
+                          >
+                            清除
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
               </div>
             </>
           )}

@@ -26,7 +26,7 @@ interface LeftSidebarProps {
   activeConversationId: string;
   onSelectConversation: (conversationId: string) => void;
   onOpenNewConversation: () => void;
-  onOpenSettings: (tab?: "model" | "relay") => void;
+  onOpenSettings: (tab?: "model" | "relay" | "mcp") => void;
 }
 
 function getLastPreview(messages: MessageEnvelope[] | undefined): string {

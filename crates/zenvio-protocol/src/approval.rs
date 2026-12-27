@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::MessageEnvelope;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalActionType {
@@ -41,6 +43,8 @@ pub struct ApprovalRequest {
     pub target_summary: String,
     pub payload: Value,
     pub edited_payload: Option<Value>,
+    #[serde(default)]
+    pub execution_result: Option<Value>,
     pub rationale: String,
     pub status: ApprovalStatus,
     pub matched_rule_id: Option<String>,
@@ -78,4 +82,38 @@ pub struct DelegationRule {
     pub hit_count: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleDelegationRuleInput {
+    pub rule_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteDelegationRuleInput {
+    pub rule_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposeActionInput {
+    pub conversation_id: String,
+    pub agent_principal_id: String,
+    pub action_type: ApprovalActionType,
+    pub target_summary: String,
+    pub payload: Value,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalOutcome {
+    pub approval: ApprovalRequest,
+    pub auto_approved: bool,
+    pub card_message: Option<MessageEnvelope>,
+    pub emitted_message: Option<MessageEnvelope>,
+    pub tool_output: Option<Value>,
 }

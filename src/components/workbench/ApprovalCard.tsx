@@ -143,6 +143,15 @@ export function ApprovalCard({ approval, compact = false, onDecide }: ApprovalCa
           <span className="font-medium text-foreground/80">理由：</span>
           {approval.rationale}
         </div>
+
+        {approval.executionResult && (
+          <div>
+            <div className="mb-1 text-[11px] font-medium text-emerald-700">执行结果</div>
+            <pre className="rounded-lg border border-emerald-200/80 bg-emerald-50/50 px-2.5 py-2 font-mono text-[10.5px] leading-relaxed text-emerald-950 whitespace-pre-wrap break-words">
+              {JSON.stringify(approval.executionResult, null, 2)}
+            </pre>
+          </div>
+        )}
       </div>
 
       {isPending && (

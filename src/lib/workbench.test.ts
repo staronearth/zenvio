@@ -202,4 +202,101 @@ describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
     const cleared = backend.deleteRelayToken();
     expect(cleared.hasToken).toBe(false);
   });
+
+  it("enforces Approval Gate, auto-approves on saved delegation rule, and restores gate on revoke", () => {
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
+
+    // 1. Delegate A2A draft -> WaitingApproval + pending card
+    const first = backend.delegateA2aTask({
+      targetConversationId: "conv_group_rnd",
+      targetAgentId: "agent_chen",
+      instruction: "确认本周发布窗口",
+    });
+    expect(first.autoApproved).toBe(false);
+    expect(first.task.status).toBe("waiting_approval");
+    expect(first.approval?.status).toBe("pending");
+
+    // 2. Approve with rememberRule -> creates delegation rule + completes A2A task
+    const approved = backend.decideApproval({
+      approvalId: first.approval!.id,
+      decision: "approve",
+      editedPayload: null,
+      rememberRule: true,
+      ruleName: "研发群自动放行",
+    });
+    expect(approved.createdRule?.name).toBe("研发群自动放行");
+    expect(backend.bootstrap().activeTasks.find((t) => t.id === first.task.id)?.status).toBe(
+      "completed",
+    );
+
+    // 3. Second delegation matches rule -> auto-approves immediately!
+    const second = backend.delegateA2aTask({
+      targetConversationId: "conv_group_rnd",
+      targetAgentId: "agent_chen",
+      instruction: "再次同步进度",
+    });
+    expect(second.autoApproved).toBe(true);
+    expect(second.task.status).toBe("completed");
+    expect(second.emittedMessage?.conversationId).toBe("conv_group_rnd");
+
+    // 4. Disable / revoke rule -> Approval Gate restored!
+    backend.toggleDelegationRule({ ruleId: approved.createdRule!.id, enabled: false });
+    const third = backend.delegateA2aTask({
+      targetConversationId: "conv_group_rnd",
+      targetAgentId: "agent_chen",
+      instruction: "停用规则后必须重新审批",
+    });
+    expect(third.autoApproved).toBe(false);
+    expect(third.approval?.status).toBe("pending");
+
+    backend.deleteDelegationRule({ ruleId: approved.createdRule!.id });
+    expect(backend.bootstrap().delegationRules.some((r) => r.id === approved.createdRule!.id)).toBe(
+      false,
+    );
+  });
+
+  it("manages MCP servers, isolates HTTP auth token, and gates tool calls through Approval Gate", () => {
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
+    const mcpSecret = "mcp-secret-token-never-in-snapshot";
+
+    const server = backend.saveMcpServer({
+      name: "jira-mcp",
+      transport: "http",
+      commandOrUrl: "https://mcp.internal/jira",
+      args: [],
+      defaultToolPolicy: "require_approval",
+      enabled: true,
+    });
+    expect(server.hasAuthToken).toBe(false);
+
+    const withTok = backend.setMcpToken({ serverId: server.id, token: mcpSecret });
+    expect(withTok.hasAuthToken).toBe(true);
+    expect(JSON.stringify(backend.bootstrap())).not.toContain(mcpSecret);
+
+    const refreshed = backend.refreshMcpTools(server.id);
+    expect(refreshed.status).toBe("connected");
+    expect(refreshed.tools.length).toBeGreaterThanOrEqual(1);
+
+    const gated = backend.callMcpTool({
+      serverId: server.id,
+      toolName: refreshed.tools[0]!.name,
+      arguments: { key: "ZENV-1" },
+      conversationId: "conv_group_rnd",
+    });
+    expect(gated.autoApproved).toBe(false);
+    expect(gated.approval.status).toBe("pending");
+
+    const executed = backend.decideApproval({
+      approvalId: gated.approval.id,
+      decision: "approve",
+      editedPayload: null,
+      rememberRule: false,
+      ruleName: null,
+    });
+    expect(executed.approval.status).toBe("executed");
+    expect(executed.toolOutput).not.toBeNull();
+
+    backend.deleteMcpServer({ serverId: server.id });
+    expect(backend.bootstrap().mcpServers.some((s) => s.id === server.id)).toBe(false);
+  });
 });

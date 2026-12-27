@@ -1,0 +1,332 @@
+import { Check, KeyRound, ShieldCheck, Trash2, X } from "lucide-react";
+import { useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Separator } from "@/components/ui/separator";
+import { Textarea } from "@/components/ui/textarea";
+import type {
+  AgentConfigSummary,
+  DeleteApiKeyInput,
+  LlmProviderKind,
+  SaveAgentConfigInput,
+  SetApiKeyInput,
+} from "@/lib/protocol";
+import { cn } from "@/lib/utils";
+
+interface ModelSettingsDialogProps {
+  open: boolean;
+  config: AgentConfigSummary | null;
+  principalId: string;
+  onClose: () => void;
+  onSaveConfig: (input: SaveAgentConfigInput) => Promise<void>;
+  onSetApiKey: (input: SetApiKeyInput) => Promise<void>;
+  onDeleteApiKey: (input: DeleteApiKeyInput) => Promise<void>;
+}
+
+const providerDefaults: Record<LlmProviderKind, { baseUrl: string; modelName: string }> = {
+  openai_compatible: {
+    baseUrl: "https://api.openai.com/v1",
+    modelName: "gpt-4.1-mini",
+  },
+  anthropic: {
+    baseUrl: "https://api.anthropic.com",
+    modelName: "claude-sonnet-4-20250514",
+  },
+};
+
+export function ModelSettingsDialog({
+  open,
+  config,
+  principalId,
+  onClose,
+  onSaveConfig,
+  onSetApiKey,
+  onDeleteApiKey,
+}: ModelSettingsDialogProps) {
+  const [providerKind, setProviderKind] = useState<LlmProviderKind>(
+    config?.providerKind ?? "openai_compatible",
+  );
+  const [baseUrl, setBaseUrl] = useState(
+    config?.baseUrl ?? providerDefaults.openai_compatible.baseUrl,
+  );
+  const [modelName, setModelName] = useState(
+    config?.modelName ?? providerDefaults.openai_compatible.modelName,
+  );
+  const [temperature, setTemperature] = useState(String(config?.temperature ?? 0.3));
+  const [systemPrompt, setSystemPrompt] = useState(config?.systemPrompt ?? "");
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [savingKey, setSavingKey] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  if (!open) return null;
+
+  const handleProviderSwitch = (next: LlmProviderKind) => {
+    setProviderKind(next);
+    const prevDefaults = providerDefaults[providerKind];
+    const nextDefaults = providerDefaults[next];
+    if (!baseUrl.trim() || baseUrl.trim() === prevDefaults.baseUrl) {
+      setBaseUrl(nextDefaults.baseUrl);
+    }
+    if (!modelName.trim() || modelName.trim() === prevDefaults.modelName) {
+      setModelName(nextDefaults.modelName);
+    }
+  };
+
+  const handleSaveConfig = async () => {
+    setSavingConfig(true);
+    setFeedback(null);
+    try {
+      const parsedTemp = Number.parseFloat(temperature);
+      await onSaveConfig({
+        principalId,
+        providerKind,
+        baseUrl: baseUrl.trim() || null,
+        modelName: modelName.trim(),
+        systemPrompt: systemPrompt.trim(),
+        temperature: Number.isFinite(parsedTemp) ? Math.min(2, Math.max(0, parsedTemp)) : 0.3,
+      });
+      setFeedback({ kind: "ok", text: "模型参数已保存至本地 SQLite（不含任何明文密钥）。" });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleSaveKey = async () => {
+    const trimmed = apiKeyDraft.trim();
+    if (!trimmed) return;
+    setSavingKey(true);
+    setFeedback(null);
+    try {
+      await onSetApiKey({ principalId, apiKey: trimmed });
+      setApiKeyDraft("");
+      setFeedback({ kind: "ok", text: "API Key 已安全写入系统钥匙串（OS Keyring）。" });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleDeleteKey = async () => {
+    setSavingKey(true);
+    setFeedback(null);
+    try {
+      await onDeleteApiKey({ principalId });
+      setApiKeyDraft("");
+      setFeedback({ kind: "ok", text: "已从系统钥匙串清除该 API Key。" });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/30 p-4 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="模型与个人静使设置"
+    >
+      <div className="w-full max-w-lg rounded-2xl border border-border bg-card shadow-lg">
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-4">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">模型与个人静使设置</h2>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
+              配置个人 Agent 运行时使用的模型端点与系统钥匙串凭据
+            </p>
+          </div>
+          <Button type="button" variant="ghost" size="icon" onClick={onClose} aria-label="关闭">
+            <X />
+          </Button>
+        </div>
+
+        <Separator />
+
+        <div className="max-h-[75vh] space-y-4 overflow-y-auto px-5 py-4">
+          {/* Provider Selector */}
+          <div className="space-y-1.5">
+            <span className="text-xs font-medium text-foreground">模型协议</span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => handleProviderSwitch("openai_compatible")}
+                className={cn(
+                  "rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer",
+                  providerKind === "openai_compatible"
+                    ? "border-primary bg-accent/60"
+                    : "border-border hover:bg-muted/50",
+                )}
+              >
+                <div className="text-xs font-semibold text-foreground">OpenAI 兼容</div>
+                <div className="mt-0.5 text-[10.5px] text-muted-foreground">
+                  OpenAI / DeepSeek / OpenRouter / Ollama
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleProviderSwitch("anthropic")}
+                className={cn(
+                  "rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer",
+                  providerKind === "anthropic"
+                    ? "border-primary bg-accent/60"
+                    : "border-border hover:bg-muted/50",
+                )}
+              >
+                <div className="text-xs font-semibold text-foreground">Anthropic 直连</div>
+                <div className="mt-0.5 text-[10.5px] text-muted-foreground">
+                  Anthropic Messages API (Claude)
+                </div>
+              </button>
+            </div>
+          </div>
+
+          {/* Endpoint + Model */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="space-y-1">
+              <span className="text-[11px] font-medium text-muted-foreground">Base URL</span>
+              <Input
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder={providerDefaults[providerKind].baseUrl}
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] font-medium text-muted-foreground">模型名称</span>
+              <Input
+                value={modelName}
+                onChange={(e) => setModelName(e.target.value)}
+                placeholder={providerDefaults[providerKind].modelName}
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                Temperature (0 - 2)
+              </span>
+              <Input
+                type="number"
+                step="0.1"
+                min="0"
+                max="2"
+                value={temperature}
+                onChange={(e) => setTemperature(e.target.value)}
+              />
+            </label>
+            <div className="sm:col-span-2 flex items-end justify-end">
+              <Button
+                type="button"
+                disabled={savingConfig || !modelName.trim()}
+                onClick={() => void handleSaveConfig()}
+              >
+                <Check />
+                保存模型配置
+              </Button>
+            </div>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              System Prompt（个人静使行为准则）
+            </span>
+            <Textarea
+              value={systemPrompt}
+              onChange={(e) => setSystemPrompt(e.target.value)}
+              rows={3}
+              placeholder="定义个人静使的语气、职责与汇报风格..."
+            />
+          </label>
+
+          <Separator />
+
+          {/* OS Keyring API Key Section */}
+          <div className="space-y-2.5 rounded-xl border border-border bg-muted/30 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                <KeyRound className="size-3.5 text-slate-600" />
+                API Key（OS Keyring 安全隔离）
+              </div>
+              <Badge variant={config?.hasApiKey ? "approved" : "pending"}>
+                {config?.hasApiKey ? "已配置" : "未配置"}
+              </Badge>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Input
+                type="password"
+                autoComplete="off"
+                value={apiKeyDraft}
+                onChange={(e) => setApiKeyDraft(e.target.value)}
+                placeholder={
+                  config?.hasApiKey
+                    ? "已安全存储（输入新密钥可覆盖，不会回显旧密钥）"
+                    : "输入 API Key，保存至系统钥匙串..."
+                }
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={savingKey || !apiKeyDraft.trim()}
+                onClick={() => void handleSaveKey()}
+              >
+                <ShieldCheck />
+                保存密钥
+              </Button>
+              {config?.hasApiKey && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={savingKey}
+                  onClick={() => void handleDeleteKey()}
+                  className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                >
+                  <Trash2 />
+                  清除
+                </Button>
+              )}
+            </div>
+
+            <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+              Keyring 槽位：
+              <span className="font-mono text-foreground/80">
+                {config?.apiKeyRef ?? "zenvio:keyring:llm:default"}
+              </span>
+              。明文密钥永不写入 SQLite、日志或前端存储，也不会通过 IPC 回传。
+            </p>
+          </div>
+
+          {feedback && (
+            <div
+              className={cn(
+                "rounded-lg border px-3 py-2 text-xs",
+                feedback.kind === "ok"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : "border-rose-200 bg-rose-50 text-rose-800",
+              )}
+            >
+              {feedback.text}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

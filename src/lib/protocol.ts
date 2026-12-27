@@ -144,10 +144,51 @@ export interface AgentConfigSummary {
   baseUrl: string | null;
   modelName: string;
   apiKeyRef: string;
+  hasApiKey: boolean;
   systemPrompt: string;
   temperature: number;
   isDefault: boolean;
   updatedAt: string;
+}
+
+export interface SaveAgentConfigInput {
+  principalId: string;
+  providerKind: LlmProviderKind;
+  baseUrl: string | null;
+  modelName: string;
+  systemPrompt: string;
+  temperature: number;
+}
+
+export interface SetApiKeyInput {
+  principalId: string;
+  apiKey: string;
+}
+
+export interface DeleteApiKeyInput {
+  principalId: string;
+}
+
+export interface AgentChatInput {
+  conversationId: string;
+  text: string;
+}
+
+export interface AgentChatStartOutput {
+  turnId: string;
+  userMessage: MessageEnvelope;
+}
+
+export type AgentStreamEventKind = "started" | "delta" | "completed" | "error";
+
+export interface AgentStreamEvent {
+  turnId: string;
+  conversationId: string;
+  kind: AgentStreamEventKind;
+  delta: string | null;
+  message: MessageEnvelope | null;
+  error: string | null;
+  errorCode: string | null;
 }
 
 export type McpTransport = "stdio" | "http";

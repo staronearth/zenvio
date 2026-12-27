@@ -7,13 +7,13 @@
 - **设计权威文档（Source of Truth）**：
   - 系统架构与领域模型：[docs/architecture.md](./docs/architecture.md)
   - v0.1 MVP 里程碑与非目标：[docs/mvp-plan.md](./docs/mvp-plan.md)
-- **当前阶段**：已完成 **M0（工程初始化与架构定稿）** 与 **M1（Cargo Workspace + SQLite 本地存储 + 三栏 UI 工作台骨架）**；后续功能按 `docs/mvp-plan.md` 中的 M2–M4 逐步落地。
+- **当前阶段**：已完成 **M0（工程初始化与架构定稿）**、**M1（Cargo Workspace + SQLite 本地存储 + 三栏 UI 工作台骨架）** 与 **M2（个人 Agent 流式对话 + OpenAI-compatible/Anthropic Provider + OS Keyring 安全凭据）**；后续功能按 `docs/mvp-plan.md` 中的 M3–M4 逐步落地。
 
 ## 技术栈（已定稿）
 
 - **桌面端与后端**：**Rust Cargo Workspace + Tauri v2**（根 `Cargo.toml` 统一管理 `crates/zenvio-protocol`、`crates/zenvio-server` 与 `src-tauri/`），采用 **Local-First（bundled SQLite + 离线 Outbox）** 搭配轻量 Rust 中继同步服务（Axum + Tokio WebSocket 实时收发 + REST 单调 `seq` 增量同步）。
 - **前端工具链与框架**：**Vite+ (`vp`)**（VoidZero 统一前端工具链，覆盖 Vite/Rolldown、Vitest、Oxlint、Oxfmt 与 Vite Task）+ **React 19 + TypeScript** + **Tailwind CSS v4 + shadcn/ui**，构建三栏极简（“静”）企业 IM 工作台（左栏导航/会话/目录、中栏消息流与内嵌审批卡片、右栏静使上下文/待审批/MCP 工具状态）。
-- **Agent 运行时与扩展（M2/M4 引入）**：Rust 原生对话循环 + `LlmProvider`（OpenAI-compatible 与直连 Anthropic）+ MCP 客户端（stdio / HTTP）+ A2A 协议抽象（v0.1 聚焦本地/工作区内多 Agent 协同，远端联邦延后至 Phase 2）。
+- **Agent 运行时与扩展**：已实现 Rust 原生流式对话循环 + `LlmProvider`（OpenAI-compatible 与直连 Anthropic SSE 流式）+ OS Keyring（`SecretStore`）；M4 将接入 MCP 客户端（stdio / HTTP）与 A2A 本地多 Agent 协同（远端联邦延后至 Phase 2）。
 - **安全与密钥（v0.1）**：轻量账号 / Workspace Token + TLS；API Keys 与敏感凭据统一存储在操作系统钥匙串（OS `keyring`）。
 
 ## 仓库目录结构
@@ -38,9 +38,13 @@
 │   ├── icons/
 │   └── src/
 │       ├── main.rs                    # 桌面端入口
-│       ├── lib.rs                     # Tauri 启动、SQLite 初始化与 IPC 注册
-│       ├── commands.rs                # Tauri IPC 命令与事件发射
-│       └── db/mod.rs                  # bundled SQLite 迁移、种子数据与仓储层
+│       ├── lib.rs                     # Tauri 启动、SQLite/Keyring 初始化与 IPC 注册
+│       ├── commands.rs                # Tauri IPC 命令（工作台、模型配置、密钥管理、流式对话）与事件发射
+│       ├── db/mod.rs                  # bundled SQLite 迁移、种子数据与仓储层
+│       ├── secrets/mod.rs             # SecretStore 抽象（OS Keyring 生产实现 + 测试内存实现）
+│       └── agent/
+│           ├── runtime.rs             # 个人静使流式对话循环、取消管理与本地 mock 测试
+│           └── providers/             # LlmProvider trait（openai.rs / anthropic.rs SSE 流式）
 ├── index.html                         # 前端入口 HTML
 ├── package.json                       # 前端依赖与脚本（npm + vite-plus + Tailwind v4 + Tauri CLI）
 ├── package-lock.json                  # npm 锁文件
@@ -60,7 +64,7 @@
     │   └── workbench.test.ts          # 工作台核心交互与回退逻辑单元测试
     └── components/
         ├── ui/                        # shadcn/ui 基础组件（Button/Badge/Card/Input/Textarea/Separator）
-        └── workbench/                 # 三栏工作台组件（LeftSidebar/CenterStream/RightPanel/ApprovalCard）
+        └── workbench/                 # 三栏工作台组件（LeftSidebar/CenterStream/RightPanel/ApprovalCard/ModelSettingsDialog）
 ```
 
 ## 核心架构不变量（必须遵守）

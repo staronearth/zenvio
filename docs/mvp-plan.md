@@ -11,7 +11,7 @@
 | ------ | ------------------------------------------------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------- |
 | **M0** | 工程初始化与架构定稿                                          | **已完成** | Tauri v2 + Vite+ (`vp`) + React 19 + TS 脚手架、`agent.md`、架构与 MVP 文档                                                |
 | **M1** | Cargo Workspace + SQLite 本地存储 + 三栏 UI 骨架              | **已完成** | 单仓 Cargo Workspace、`zenvio-protocol`、`zenvio-server` 骨架、SQLite 迁移与仓储层、Tailwind CSS v4 + shadcn/ui 三栏工作台 |
-| **M2** | 个人 Agent 对话闭环 + LLM Provider + OS Keyring               | 待开始     | `LlmProvider`（OpenAI-compatible / Anthropic）、流式对话、OS Keyring 密钥管理、静使设置面板                                |
+| **M2** | 个人 Agent 对话闭环 + LLM Provider + OS Keyring               | **已完成** | `LlmProvider`（OpenAI-compatible / Anthropic SSE 流式）、OS Keyring `SecretStore`、个人静使流式对话与模型设置弹窗          |
 | **M3** | 轻量中继同步服务 + WebSocket/REST 同步 + 联系人与群组         | 待开始     | `zenvio-server`、WSS 实时收发、REST 增量 `seq` 同步、本地 Outbox 离线重放、私聊与群聊                                      |
 | **M4** | 多 Agent 协同 + 审批门禁/规则委托 + MCP 工具接入 + 端到端验证 | 待开始     | Approval Gate + 委托规则引擎、双向同步审批卡片、MCP（stdio / HTTP）桥接、A2A 本地协同与 E2E 验收                           |
 
@@ -53,7 +53,7 @@
 
 ---
 
-### M2：个人 Agent 对话闭环 + LLM Provider + OS Keyring
+### M2：个人 Agent 对话闭环 + LLM Provider + OS Keyring（已完成）
 
 - **目标**：让每位用户在本地即可与自己的个人 Agent（静使）完成流式对话，并安全管理模型 API 密钥。
 - **核心范围**：
@@ -64,9 +64,9 @@
   3. 实现内置 Personal Agent 对话循环（上下文窗口组装、流式 token 通过 Tauri Event 推送至前端、支持中断生成、持久化回复消息）。
   4. 前端完成「我的静使」置顶对话流、Markdown 渲染、流式打字展示与模型设置弹窗（Provider 选择、API Key 写入 Keyring、连通性测试）。
 - **关键文件 / Crate**：
-  - `src-tauri/src/secrets/*`
-  - `src-tauri/src/agent/runtime.rs`、`src-tauri/src/agent/providers/{openai.rs,anthropic.rs}`
-  - `src/features/chat/*`、`src/features/settings/*`
+  - `src-tauri/src/secrets/mod.rs`
+  - `src-tauri/src/agent/runtime.rs`、`src-tauri/src/agent/providers/{mod.rs,openai.rs,anthropic.rs}`
+  - `src/components/workbench/{CenterStream.tsx,ModelSettingsDialog.tsx,RightPanel.tsx}`、`src/lib/{protocol.ts,tauri.ts,workbench.test.ts}`
 - **出口标准与验证命令**：
   - `cargo test --workspace`（含 Provider 请求构造/SSE 解析与 mock 流式响应测试、Keyring 抽象单元测试）通过。
   - `npm run check`、`npx vp test --run`、`npm run build` 通过。

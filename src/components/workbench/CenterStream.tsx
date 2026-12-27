@@ -1,4 +1,16 @@
-import { Bot, Clock, Database, SendHorizontal, Sparkles, User, Users } from "lucide-react";
+import {
+  AlertCircle,
+  Bot,
+  Clock,
+  Database,
+  KeyRound,
+  Loader2,
+  SendHorizontal,
+  Sparkles,
+  Square,
+  User,
+  Users,
+} from "lucide-react";
 import { type KeyboardEvent, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -16,15 +28,30 @@ import type {
 import { cn } from "@/lib/utils";
 import { ApprovalCard } from "./ApprovalCard";
 
+export interface ActiveStreamState {
+  turnId: string;
+  conversationId: string;
+  content: string;
+  status: "streaming" | "error";
+  error?: string;
+  errorCode?: string | null;
+}
+
 interface CenterStreamProps {
   conversation: Conversation | undefined;
   messages: MessageEnvelope[];
   principalsById: Record<string, Principal>;
   approvalsById: Record<string, ApprovalRequest>;
   currentHuman: Principal;
+  personalAgent: Principal;
+  hasApiKey: boolean;
   syncCursor: SyncCursor;
   outboxPendingCount: number;
+  activeStream: ActiveStreamState | null;
   onSendMessage: (text: string) => Promise<void>;
+  onCancelStream: (turnId: string) => Promise<void>;
+  onDismissStreamError: () => void;
+  onOpenSettings: () => void;
   onDecideApproval: (input: ApprovalDecisionInput) => Promise<void>;
 }
 
@@ -43,17 +70,30 @@ export function CenterStream({
   principalsById,
   approvalsById,
   currentHuman,
+  personalAgent,
+  hasApiKey,
   syncCursor,
   outboxPendingCount,
+  activeStream,
   onSendMessage,
+  onCancelStream,
+  onDismissStreamError,
+  onOpenSettings,
   onDecideApproval,
 }: CenterStreamProps) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
 
+  const isStreamingHere =
+    activeStream?.status === "streaming" && activeStream.conversationId === conversation?.id;
+  const streamErrorHere =
+    activeStream?.status === "error" && activeStream.conversationId === conversation?.id
+      ? activeStream
+      : null;
+
   const handleSubmit = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || !conversation || sending) return;
+    if (!trimmed || !conversation || sending || isStreamingHere) return;
     setSending(true);
     try {
       await onSendMessage(trimmed);
@@ -189,6 +229,58 @@ export function CenterStream({
               </div>
             );
           })}
+
+          {/* Live Streaming Personal Agent Bubble */}
+          {isStreamingHere && activeStream && (
+            <div className="flex flex-col items-start gap-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                <span className="font-medium text-foreground/90">{personalAgent.displayName}</span>
+                <Badge variant="agent" className="px-1.5 py-0 text-[10px]">
+                  <Loader2 className="size-2.5 animate-spin" />
+                  生成中
+                </Badge>
+              </div>
+              <div className="max-w-[85%] rounded-2xl rounded-tl-sm border border-slate-200/90 bg-card px-3.5 py-2.5 text-[13px] leading-relaxed text-foreground shadow-2xs whitespace-pre-wrap break-words">
+                {activeStream.content || "正在思考并连接模型..."}
+                <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-slate-400 align-middle" />
+              </div>
+            </div>
+          )}
+
+          {/* Stream / Unconfigured API Key Error Guidance */}
+          {streamErrorHere && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 py-3 text-xs text-rose-900">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="mt-0.5 size-4 shrink-0 text-rose-600" />
+                  <div className="space-y-1">
+                    <div className="font-medium">个人静使回复未完成</div>
+                    <p className="text-[11.5px] leading-relaxed text-rose-800/90">
+                      {streamErrorHere.error ?? "模型调用失败，请检查网络或配置。"}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={onDismissStreamError}
+                  className="text-rose-700 hover:bg-rose-100/70"
+                >
+                  忽略
+                </Button>
+              </div>
+              {(streamErrorHere.errorCode === "missing_api_key" ||
+                streamErrorHere.errorCode === "invalid_api_key") && (
+                <div className="mt-2.5 pl-6">
+                  <Button type="button" size="sm" variant="outline" onClick={onOpenSettings}>
+                    <KeyRound />
+                    前往配置 API Key（OS Keyring）
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -197,6 +289,18 @@ export function CenterStream({
       {/* Composer */}
       <div className="bg-card/70 px-5 py-3">
         <div className="mx-auto max-w-3xl">
+          {conversation.kind === "agent_dm" && !hasApiKey && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-amber-200/80 bg-amber-50/60 px-3 py-1.5 text-[11px] text-amber-900">
+              <span>尚未在系统钥匙串配置 LLM API Key，配置后即可与个人静使流式对话。</span>
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="shrink-0 font-medium underline underline-offset-2 hover:text-amber-950 cursor-pointer"
+              >
+                去配置
+              </button>
+            </div>
+          )}
           <div className="rounded-xl border border-border bg-card p-2 shadow-2xs focus-within:ring-2 focus-within:ring-ring/30">
             <Textarea
               value={draft}
@@ -215,15 +319,27 @@ export function CenterStream({
                 <Sparkles className="size-3 text-slate-500" />
                 <span>外发与敏感工具默认经审批门禁确认</span>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                disabled={sending || !draft.trim()}
-                onClick={() => void handleSubmit()}
-              >
-                <SendHorizontal />
-                发送
-              </Button>
+              {isStreamingHere && activeStream ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void onCancelStream(activeStream.turnId)}
+                >
+                  <Square />
+                  停止生成
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={sending || !draft.trim()}
+                  onClick={() => void handleSubmit()}
+                >
+                  <SendHorizontal />
+                  发送
+                </Button>
+              )}
             </div>
           </div>
         </div>

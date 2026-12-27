@@ -1,46 +1,68 @@
+use std::sync::Arc;
+
 use tauri::{AppHandle, Emitter, State};
+use uuid::Uuid;
 use zenvio_protocol::{
-    ApprovalDecisionInput, ApprovalDecisionOutput, ApprovalRequest, Conversation, MessageEnvelope,
-    Principal, SendMessageInput, SendMessageOutput, WorkbenchSnapshot,
+    AgentChatInput, AgentChatStartOutput, AgentConfigSummary, ApprovalDecisionInput,
+    ApprovalDecisionOutput, ApprovalRequest, Conversation, DeleteApiKeyInput, MessageEnvelope,
+    Principal, SaveAgentConfigInput, SendMessageInput, SendMessageOutput, SetApiKeyInput,
+    WorkbenchSnapshot,
 };
 
+use crate::agent::runtime::{execute_personal_agent_turn, AgentTurnManager};
 use crate::db::Database;
+use crate::secrets::SecretStore;
 
-#[tauri::command]
-pub fn workbench_bootstrap(db: State<'_, Database>) -> Result<WorkbenchSnapshot, String> {
-    db.load_workbench_snapshot().map_err(|e| e.to_string())
+pub struct AppServices {
+    pub db: Arc<Database>,
+    pub secrets: Arc<dyn SecretStore>,
+    pub turns: Arc<AgentTurnManager>,
 }
 
 #[tauri::command]
-pub fn conversation_list(db: State<'_, Database>) -> Result<Vec<Conversation>, String> {
-    db.list_conversations().map_err(|e| e.to_string())
+pub fn workbench_bootstrap(services: State<'_, AppServices>) -> Result<WorkbenchSnapshot, String> {
+    services
+        .db
+        .load_workbench_snapshot(services.secrets.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn conversation_list(services: State<'_, AppServices>) -> Result<Vec<Conversation>, String> {
+    services.db.list_conversations().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn message_list(
-    db: State<'_, Database>,
+    services: State<'_, AppServices>,
     conversation_id: String,
 ) -> Result<Vec<MessageEnvelope>, String> {
-    db.list_messages(&conversation_id).map_err(|e| e.to_string())
+    services
+        .db
+        .list_messages(&conversation_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn principal_list(db: State<'_, Database>) -> Result<Vec<Principal>, String> {
-    db.list_principals().map_err(|e| e.to_string())
+pub fn principal_list(services: State<'_, AppServices>) -> Result<Vec<Principal>, String> {
+    services.db.list_principals().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn approval_list(db: State<'_, Database>) -> Result<Vec<ApprovalRequest>, String> {
-    db.list_approvals().map_err(|e| e.to_string())
+pub fn approval_list(services: State<'_, AppServices>) -> Result<Vec<ApprovalRequest>, String> {
+    services.db.list_approvals().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn message_send(
     app: AppHandle,
-    db: State<'_, Database>,
+    services: State<'_, AppServices>,
     input: SendMessageInput,
 ) -> Result<SendMessageOutput, String> {
-    let output = db.send_local_message(input).map_err(|e| e.to_string())?;
+    let output = services
+        .db
+        .send_local_message(input)
+        .map_err(|e| e.to_string())?;
     let _ = app.emit("zenvio://message/received", &output.message);
     Ok(output)
 }
@@ -48,13 +70,143 @@ pub fn message_send(
 #[tauri::command]
 pub fn approval_decide(
     app: AppHandle,
-    db: State<'_, Database>,
+    services: State<'_, AppServices>,
     input: ApprovalDecisionInput,
 ) -> Result<ApprovalDecisionOutput, String> {
-    let output = db.decide_approval(input).map_err(|e| e.to_string())?;
+    let output = services
+        .db
+        .decide_approval(input)
+        .map_err(|e| e.to_string())?;
     let _ = app.emit("zenvio://approval/updated", &output.approval);
     if let Some(ref msg) = output.emitted_message {
         let _ = app.emit("zenvio://message/received", msg);
     }
     Ok(output)
+}
+
+#[tauri::command]
+pub fn agent_config_get(
+    services: State<'_, AppServices>,
+    principal_id: Option<String>,
+) -> Result<Option<AgentConfigSummary>, String> {
+    let target = principal_id.unwrap_or_else(|| "agent_lin".to_string());
+    services
+        .db
+        .get_default_agent_config(&target, services.secrets.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn agent_config_save(
+    services: State<'_, AppServices>,
+    input: SaveAgentConfigInput,
+) -> Result<AgentConfigSummary, String> {
+    services
+        .db
+        .save_agent_config(input, services.secrets.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn agent_api_key_set(
+    services: State<'_, AppServices>,
+    input: SetApiKeyInput,
+) -> Result<AgentConfigSummary, String> {
+    let cfg = services
+        .db
+        .get_default_agent_config(&input.principal_id, services.secrets.as_ref())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("agent config not found for {}", input.principal_id))?;
+
+    services
+        .secrets
+        .set_secret(&cfg.api_key_ref, &input.api_key)
+        .map_err(|e| e.to_string())?;
+
+    services
+        .db
+        .get_default_agent_config(&input.principal_id, services.secrets.as_ref())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("agent config not found for {}", input.principal_id))
+}
+
+#[tauri::command]
+pub fn agent_api_key_delete(
+    services: State<'_, AppServices>,
+    input: DeleteApiKeyInput,
+) -> Result<AgentConfigSummary, String> {
+    let cfg = services
+        .db
+        .get_default_agent_config(&input.principal_id, services.secrets.as_ref())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("agent config not found for {}", input.principal_id))?;
+
+    services
+        .secrets
+        .delete_secret(&cfg.api_key_ref)
+        .map_err(|e| e.to_string())?;
+
+    services
+        .db
+        .get_default_agent_config(&input.principal_id, services.secrets.as_ref())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("agent config not found for {}", input.principal_id))
+}
+
+#[tauri::command]
+pub fn agent_chat_send(
+    app: AppHandle,
+    services: State<'_, AppServices>,
+    input: AgentChatInput,
+) -> Result<AgentChatStartOutput, String> {
+    let sent = services
+        .db
+        .send_local_message(SendMessageInput {
+            conversation_id: input.conversation_id.clone(),
+            sender_principal_id: "human_lin".to_string(),
+            text: input.text,
+            reply_to_message_id: None,
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("zenvio://message/received", &sent.message);
+
+    let turn_id = format!("turn_{}", Uuid::now_v7());
+    let cancel_rx = services.turns.register(&turn_id);
+
+    let db = Arc::clone(&services.db);
+    let secrets = Arc::clone(&services.secrets);
+    let turns = Arc::clone(&services.turns);
+    let conv_id = input.conversation_id;
+    let spawn_turn_id = turn_id.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let app_for_events = app.clone();
+        let result = execute_personal_agent_turn(
+            db,
+            secrets,
+            spawn_turn_id.clone(),
+            conv_id,
+            "agent_lin".to_string(),
+            cancel_rx,
+            move |event| {
+                let _ = app_for_events.emit("zenvio://agent/stream", &event);
+            },
+        )
+        .await;
+
+        if let Ok(agent_msg) = result {
+            let _ = app.emit("zenvio://message/received", &agent_msg);
+        }
+        turns.finish(&spawn_turn_id);
+    });
+
+    Ok(AgentChatStartOutput {
+        turn_id,
+        user_message: sent.message,
+    })
+}
+
+#[tauri::command]
+pub fn agent_chat_cancel(services: State<'_, AppServices>, turn_id: String) -> bool {
+    services.turns.cancel(&turn_id)
 }

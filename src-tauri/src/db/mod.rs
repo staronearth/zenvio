@@ -12,9 +12,11 @@ use zenvio_protocol::{
     ApprovalDecisionKind, ApprovalDecisionOutput, ApprovalRequest, ApprovalStatus, Conversation,
     ConversationKind, DelegationDecision, DelegationRule, DeliveryState, LlmProviderKind,
     McpServerSummary, McpToolPolicy, McpTransport, MessageEnvelope, MessageType, OutboxItem,
-    OutboxStatus, Principal, PrincipalKind, PrincipalStatus, SendMessageInput, SendMessageOutput,
-    SyncCursor, WorkbenchSnapshot,
+    OutboxStatus, Principal, PrincipalKind, PrincipalStatus, SaveAgentConfigInput,
+    SendMessageInput, SendMessageOutput, SyncCursor, WorkbenchSnapshot,
 };
+
+use crate::secrets::SecretStore;
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -484,7 +486,10 @@ impl Database {
         Ok(())
     }
 
-    pub fn load_workbench_snapshot(&self) -> DbResult<WorkbenchSnapshot> {
+    pub fn load_workbench_snapshot(
+        &self,
+        secret_store: &dyn SecretStore,
+    ) -> DbResult<WorkbenchSnapshot> {
         let principals = self.list_principals()?;
         let current_human = principals
             .iter()
@@ -510,7 +515,7 @@ impl Database {
 
         let approvals = self.list_approvals()?;
         let delegation_rules = self.list_delegation_rules()?;
-        let agent_config = self.get_default_agent_config(&personal_agent.id)?;
+        let agent_config = self.get_default_agent_config(&personal_agent.id, secret_store)?;
         let mcp_servers = self.list_mcp_servers()?;
         let sync_cursor = self.get_sync_cursor("workspace:ws_zenvio")?;
         let outbox_pending_count = self.count_pending_outbox()?;
@@ -804,6 +809,7 @@ impl Database {
     pub fn get_default_agent_config(
         &self,
         principal_id: &str,
+        secret_store: &dyn SecretStore,
     ) -> DbResult<Option<AgentConfigSummary>> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let row = conn
@@ -824,6 +830,7 @@ impl Database {
                         base_url: row.get(3)?,
                         model_name: row.get(4)?,
                         api_key_ref: row.get(5)?,
+                        has_api_key: false,
                         system_prompt: row.get(6)?,
                         temperature: row.get(7)?,
                         is_default: row.get::<_, i64>(8)? != 0,
@@ -832,7 +839,164 @@ impl Database {
                 },
             )
             .optional()?;
-        Ok(row)
+        Ok(row.map(|mut cfg| {
+            cfg.has_api_key = secret_store.has_secret(&cfg.api_key_ref).unwrap_or(false);
+            cfg
+        }))
+    }
+
+    pub fn save_agent_config(
+        &self,
+        input: SaveAgentConfigInput,
+        secret_store: &dyn SecretStore,
+    ) -> DbResult<AgentConfigSummary> {
+        let model_name = input.model_name.trim().to_string();
+        if model_name.is_empty() {
+            return Err(DbError::InvalidInput(
+                "model name cannot be empty".to_string(),
+            ));
+        }
+        let temperature = input.temperature.clamp(0.0, 2.0);
+        let provider_str = match input.provider_kind {
+            LlmProviderKind::OpenaiCompatible => "openai_compatible",
+            LlmProviderKind::Anthropic => "anthropic",
+        };
+        let normalized_base_url = input
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let now = Utc::now().to_rfc3339();
+
+        let (cfg_id, api_key_ref) = {
+            let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, api_key_ref FROM agent_configs WHERE principal_id = ?1 ORDER BY is_default DESC LIMIT 1",
+                    params![&input.principal_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            if let Some((existing_id, existing_ref)) = existing {
+                conn.execute(
+                    "UPDATE agent_configs
+                     SET provider_kind = ?1, base_url = ?2, model_name = ?3, system_prompt = ?4, temperature = ?5, updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        provider_str,
+                        &normalized_base_url,
+                        &model_name,
+                        input.system_prompt.trim(),
+                        temperature,
+                        &now,
+                        &existing_id
+                    ],
+                )?;
+                (existing_id, existing_ref)
+            } else {
+                let new_id = format!("cfg_{}", Uuid::now_v7());
+                let new_ref = format!("zenvio:keyring:llm:{}", input.principal_id);
+                conn.execute(
+                    "INSERT INTO agent_configs (id, principal_id, provider_kind, base_url, model_name, api_key_ref, system_prompt, temperature, is_default, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
+                    params![
+                        &new_id,
+                        &input.principal_id,
+                        provider_str,
+                        &normalized_base_url,
+                        &model_name,
+                        &new_ref,
+                        input.system_prompt.trim(),
+                        temperature,
+                        &now
+                    ],
+                )?;
+                (new_id, new_ref)
+            }
+        };
+
+        let has_api_key = secret_store.has_secret(&api_key_ref).unwrap_or(false);
+        Ok(AgentConfigSummary {
+            id: cfg_id,
+            principal_id: input.principal_id,
+            provider_kind: input.provider_kind,
+            base_url: normalized_base_url,
+            model_name,
+            api_key_ref,
+            has_api_key,
+            system_prompt: input.system_prompt.trim().to_string(),
+            temperature,
+            is_default: true,
+            updated_at: now,
+        })
+    }
+
+    pub fn append_agent_message(
+        &self,
+        conversation_id: &str,
+        agent_principal_id: &str,
+        text: &str,
+    ) -> DbResult<MessageEnvelope> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput(
+                "agent message text cannot be empty".to_string(),
+            ));
+        }
+
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let now = Utc::now().to_rfc3339();
+        let msg_id = format!("msg_{}", Uuid::now_v7());
+        let client_msg_id = format!("cmsg_{}", Uuid::now_v7());
+        let content = json!({ "text": trimmed });
+
+        let owner_human_id: Option<String> = tx
+            .query_row(
+                "SELECT owner_human_id FROM principals WHERE id = ?1",
+                params![agent_principal_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        tx.execute(
+            "INSERT INTO messages (id, client_msg_id, conversation_id, sender_principal_id, on_behalf_of_human_id, reply_to_message_id, msg_type, content_json, server_seq, delivery_state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'markdown', ?6, NULL, 'delivered', ?7)",
+            params![
+                &msg_id,
+                &client_msg_id,
+                conversation_id,
+                agent_principal_id,
+                &owner_human_id,
+                content.to_string(),
+                &now
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE conversations SET last_message_id = ?1, last_activity_at = ?2 WHERE id = ?3",
+            params![&msg_id, &now, conversation_id],
+        )?;
+
+        tx.commit()?;
+
+        Ok(MessageEnvelope {
+            id: msg_id,
+            client_msg_id,
+            conversation_id: conversation_id.to_string(),
+            sender_principal_id: agent_principal_id.to_string(),
+            on_behalf_of_human_id: owner_human_id,
+            reply_to_message_id: None,
+            msg_type: MessageType::Markdown,
+            content,
+            server_seq: None,
+            delivery_state: DeliveryState::Delivered,
+            created_at: now,
+        })
     }
 
     pub fn list_mcp_servers(&self) -> DbResult<Vec<McpServerSummary>> {
@@ -1322,15 +1486,17 @@ fn parse_approval_status(raw: &str) -> ApprovalStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::InMemorySecretStore;
 
     #[test]
     fn migrations_create_all_architecture_tables_and_seed_snapshot() {
         let db = Database::open_in_memory().expect("open in-memory db");
+        let secrets = InMemorySecretStore::new();
         db.seed_if_empty().expect("seed db");
         // Calling seed twice is idempotent
         db.seed_if_empty().expect("idempotent seed");
 
-        let snapshot = db.load_workbench_snapshot().expect("load snapshot");
+        let snapshot = db.load_workbench_snapshot(&secrets).expect("load snapshot");
         assert_eq!(snapshot.current_human.id, "human_lin");
         assert_eq!(snapshot.personal_agent.id, "agent_lin");
         assert_eq!(snapshot.conversations.len(), 3);
@@ -1338,14 +1504,39 @@ mod tests {
         assert_eq!(snapshot.mcp_servers.len(), 2);
         assert_eq!(snapshot.delegation_rules.len(), 1);
         assert_eq!(snapshot.sync_cursor.last_seq, 6);
-        assert_eq!(
-            snapshot
-                .agent_config
-                .as_ref()
-                .expect("agent config")
-                .api_key_ref,
-            "zenvio:keyring:llm:default"
-        );
+        let cfg = snapshot.agent_config.as_ref().expect("agent config");
+        assert_eq!(cfg.api_key_ref, "zenvio:keyring:llm:default");
+        assert!(!cfg.has_api_key);
+    }
+
+    #[test]
+    fn save_agent_config_persists_non_secret_fields_only() {
+        let db = Database::open_in_memory().expect("open db");
+        let secrets = InMemorySecretStore::new();
+        db.seed_if_empty().expect("seed");
+
+        secrets
+            .set_secret("zenvio:keyring:llm:default", "sk-secret-never-in-db")
+            .expect("store key");
+
+        let saved = db
+            .save_agent_config(
+                SaveAgentConfigInput {
+                    principal_id: "agent_lin".to_string(),
+                    provider_kind: LlmProviderKind::Anthropic,
+                    base_url: Some("https://api.anthropic.com".to_string()),
+                    model_name: "claude-sonnet-4-20250514".to_string(),
+                    system_prompt: "保持克制简洁".to_string(),
+                    temperature: 0.4,
+                },
+                &secrets,
+            )
+            .expect("save config");
+
+        assert_eq!(saved.provider_kind, LlmProviderKind::Anthropic);
+        assert_eq!(saved.model_name, "claude-sonnet-4-20250514");
+        assert!(saved.has_api_key);
+        assert_eq!(saved.api_key_ref, "zenvio:keyring:llm:default");
     }
 
     #[test]

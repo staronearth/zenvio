@@ -19,5 +19,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
+reqwest = { version = "0.13", features = ["json", "stream"] }
+futures-util = "0.3"
 rusqlite = { version = "0.44", features = ["bundled"] }
 zenvio-protocol = { path = "crates/zenvio-protocol" }

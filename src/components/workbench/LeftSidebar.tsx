@@ -1,4 +1,4 @@
-import { Bot, MessageSquare, Search, Sparkles, User, Users } from "lucide-react";
+import { Bot, MessageSquare, Search, Settings, Sparkles, User, Users } from "lucide-react";
 import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +17,7 @@ interface LeftSidebarProps {
   approvals: ApprovalRequest[];
   activeConversationId: string;
   onSelectConversation: (conversationId: string) => void;
+  onOpenSettings: () => void;
 }
 
 function getLastPreview(messages: MessageEnvelope[] | undefined): string {
@@ -36,6 +37,7 @@ export function LeftSidebar({
   approvals,
   activeConversationId,
   onSelectConversation,
+  onOpenSettings,
 }: LeftSidebarProps) {
   const [navTab, setNavTab] = useState<"conversations" | "directory">("conversations");
   const [query, setQuery] = useState("");
@@ -257,7 +259,14 @@ export function LeftSidebar({
           <span className="size-1.5 rounded-full bg-emerald-500" />
           Local-First SQLite
         </span>
-        <span>v0.1 · M1</span>
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-foreground/80 transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
+        >
+          <Settings className="size-3" />
+          模型设置
+        </button>
       </div>
     </aside>
   );

@@ -2,14 +2,21 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type {
+  AgentChatInput,
+  AgentChatStartOutput,
+  AgentConfigSummary,
+  AgentStreamEvent,
   ApprovalDecisionInput,
   ApprovalDecisionOutput,
   ApprovalRequest,
   DelegationRule,
+  DeleteApiKeyInput,
   MessageEnvelope,
   OutboxItem,
+  SaveAgentConfigInput,
   SendMessageInput,
   SendMessageOutput,
+  SetApiKeyInput,
   WorkbenchSnapshot,
 } from "./protocol";
 
@@ -314,6 +321,7 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
       baseUrl: "https://api.openai.com/v1",
       modelName: "gpt-4.1-mini",
       apiKeyRef: "zenvio:keyring:llm:default",
+      hasApiKey: false,
       systemPrompt:
         "你是林岚的个人静使（Personal Agent）。保持安静、克制、清晰，所有外发消息和写操作工具必须先经审批门禁。",
       temperature: 0.3,
@@ -373,14 +381,88 @@ export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
 
 export class InMemoryWorkbenchBackend {
   private snapshot: WorkbenchSnapshot;
+  private secrets = new Map<string, string>();
+  private streamListeners = new Set<(event: AgentStreamEvent) => void>();
+  private cancelledTurns = new Set<string>();
   private counter = 1;
+  private streamDelayMs: number;
 
-  constructor(initial?: WorkbenchSnapshot) {
+  constructor(initial?: WorkbenchSnapshot, options?: { streamDelayMs?: number }) {
     this.snapshot = initial ?? createFallbackWorkbenchSnapshot();
+    this.streamDelayMs = options?.streamDelayMs ?? 120;
+  }
+
+  onStream(listener: (event: AgentStreamEvent) => void): () => void {
+    this.streamListeners.add(listener);
+    return () => {
+      this.streamListeners.delete(listener);
+    };
+  }
+
+  private emitStream(event: AgentStreamEvent) {
+    for (const listener of this.streamListeners) {
+      listener(structuredClone(event));
+    }
   }
 
   bootstrap(): WorkbenchSnapshot {
     return structuredClone(this.snapshot);
+  }
+
+  getAgentConfig(): AgentConfigSummary | null {
+    return this.snapshot.agentConfig ? structuredClone(this.snapshot.agentConfig) : null;
+  }
+
+  saveAgentConfig(input: SaveAgentConfigInput): AgentConfigSummary {
+    const modelName = input.modelName.trim();
+    if (!modelName) {
+      throw new Error("model name cannot be empty");
+    }
+    const now = new Date().toISOString();
+    const apiKeyRef = this.snapshot.agentConfig?.apiKeyRef ?? "zenvio:keyring:llm:default";
+    const next: AgentConfigSummary = {
+      id: this.snapshot.agentConfig?.id ?? "cfg_default",
+      principalId: input.principalId,
+      providerKind: input.providerKind,
+      baseUrl: input.baseUrl?.trim() ? input.baseUrl.trim() : null,
+      modelName,
+      apiKeyRef,
+      hasApiKey: this.secrets.has(apiKeyRef),
+      systemPrompt: input.systemPrompt.trim(),
+      temperature: Math.min(2, Math.max(0, input.temperature)),
+      isDefault: true,
+      updatedAt: now,
+    };
+    this.snapshot.agentConfig = next;
+    return structuredClone(next);
+  }
+
+  setApiKey(input: SetApiKeyInput): AgentConfigSummary {
+    const cfg = this.snapshot.agentConfig;
+    if (!cfg) {
+      throw new Error(`agent config not found for ${input.principalId}`);
+    }
+    const trimmed = input.apiKey.trim();
+    if (trimmed) {
+      this.secrets.set(cfg.apiKeyRef, trimmed);
+      cfg.hasApiKey = true;
+    } else {
+      this.secrets.delete(cfg.apiKeyRef);
+      cfg.hasApiKey = false;
+    }
+    cfg.updatedAt = new Date().toISOString();
+    return structuredClone(cfg);
+  }
+
+  deleteApiKey(input: DeleteApiKeyInput): AgentConfigSummary {
+    const cfg = this.snapshot.agentConfig;
+    if (!cfg) {
+      throw new Error(`agent config not found for ${input.principalId}`);
+    }
+    this.secrets.delete(cfg.apiKeyRef);
+    cfg.hasApiKey = false;
+    cfg.updatedAt = new Date().toISOString();
+    return structuredClone(cfg);
   }
 
   sendMessage(input: SendMessageInput): SendMessageOutput {
@@ -442,6 +524,135 @@ export class InMemoryWorkbenchBackend {
       message: structuredClone(message),
       outboxItem: structuredClone(outboxItem),
     };
+  }
+
+  sendAgentChat(input: AgentChatInput): AgentChatStartOutput {
+    const sent = this.sendMessage({
+      conversationId: input.conversationId,
+      senderPrincipalId: this.snapshot.currentHuman.id,
+      text: input.text,
+      replyToMessageId: null,
+    });
+
+    const turnId = `turn_local_${this.counter++}`;
+    const cfg = this.snapshot.agentConfig;
+    const hasKey = cfg ? this.secrets.has(cfg.apiKeyRef) : false;
+
+    queueMicrotask(() => {
+      if (!cfg || !hasKey) {
+        this.emitStream({
+          turnId,
+          conversationId: input.conversationId,
+          kind: "error",
+          delta: null,
+          message: null,
+          error: "尚未配置模型 API Key，请先在模型设置中保存至系统钥匙串",
+          errorCode: "missing_api_key",
+        });
+        return;
+      }
+
+      this.emitStream({
+        turnId,
+        conversationId: input.conversationId,
+        kind: "started",
+        delta: null,
+        message: null,
+        error: null,
+        errorCode: null,
+      });
+
+      const chunks = [
+        `已收到你的指令（「${input.text.trim()}」）。`,
+        `当前使用 ${cfg.providerKind === "anthropic" ? "Anthropic" : "OpenAI 兼容"} · ${cfg.modelName}（浏览器预览模式模拟流式回复），`,
+        "若涉及外发消息或写入工具，仍会先经审批门禁由你确认。",
+      ];
+
+      let index = 0;
+      const emitNext = () => {
+        if (this.cancelledTurns.has(turnId)) {
+          this.cancelledTurns.delete(turnId);
+          this.emitStream({
+            turnId,
+            conversationId: input.conversationId,
+            kind: "error",
+            delta: null,
+            message: null,
+            error: "已取消本次生成",
+            errorCode: "cancelled",
+          });
+          return;
+        }
+
+        if (index < chunks.length) {
+          const delta = chunks[index++] ?? "";
+          this.emitStream({
+            turnId,
+            conversationId: input.conversationId,
+            kind: "delta",
+            delta,
+            message: null,
+            error: null,
+            errorCode: null,
+          });
+          if (this.streamDelayMs <= 0) {
+            queueMicrotask(emitNext);
+          } else {
+            setTimeout(emitNext, this.streamDelayMs);
+          }
+          return;
+        }
+
+        const now = new Date().toISOString();
+        const seqId = this.counter++;
+        const agentMsg: MessageEnvelope = {
+          id: `msg_agent_${seqId}`,
+          clientMsgId: `cmsg_agent_${seqId}`,
+          conversationId: input.conversationId,
+          senderPrincipalId: this.snapshot.personalAgent.id,
+          onBehalfOfHumanId: this.snapshot.currentHuman.id,
+          replyToMessageId: null,
+          msgType: "markdown",
+          content: { text: chunks.join("") },
+          serverSeq: null,
+          deliveryState: "delivered",
+          createdAt: now,
+        };
+        const existing = this.snapshot.messagesByConversation[input.conversationId] ?? [];
+        this.snapshot.messagesByConversation[input.conversationId] = [...existing, agentMsg];
+        const conv = this.snapshot.conversations.find((c) => c.id === input.conversationId);
+        if (conv) {
+          conv.lastMessageId = agentMsg.id;
+          conv.lastActivityAt = now;
+        }
+
+        this.emitStream({
+          turnId,
+          conversationId: input.conversationId,
+          kind: "completed",
+          delta: null,
+          message: agentMsg,
+          error: null,
+          errorCode: null,
+        });
+      };
+
+      if (this.streamDelayMs <= 0) {
+        queueMicrotask(emitNext);
+      } else {
+        setTimeout(emitNext, this.streamDelayMs);
+      }
+    });
+
+    return {
+      turnId,
+      userMessage: sent.message,
+    };
+  }
+
+  cancelAgentChat(turnId: string): boolean {
+    this.cancelledTurns.add(turnId);
+    return true;
   }
 
   decideApproval(input: ApprovalDecisionInput): ApprovalDecisionOutput {
@@ -531,6 +742,41 @@ export async function sendMessage(input: SendMessageInput): Promise<SendMessageO
   return fallbackBackend.sendMessage(input);
 }
 
+export async function sendAgentChat(input: AgentChatInput): Promise<AgentChatStartOutput> {
+  if (isTauriRuntime()) {
+    return invoke<AgentChatStartOutput>("agent_chat_send", { input });
+  }
+  return fallbackBackend.sendAgentChat(input);
+}
+
+export async function cancelAgentChat(turnId: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("agent_chat_cancel", { turnId });
+  }
+  return fallbackBackend.cancelAgentChat(turnId);
+}
+
+export async function saveAgentConfig(input: SaveAgentConfigInput): Promise<AgentConfigSummary> {
+  if (isTauriRuntime()) {
+    return invoke<AgentConfigSummary>("agent_config_save", { input });
+  }
+  return fallbackBackend.saveAgentConfig(input);
+}
+
+export async function setAgentApiKey(input: SetApiKeyInput): Promise<AgentConfigSummary> {
+  if (isTauriRuntime()) {
+    return invoke<AgentConfigSummary>("agent_api_key_set", { input });
+  }
+  return fallbackBackend.setApiKey(input);
+}
+
+export async function deleteAgentApiKey(input: DeleteApiKeyInput): Promise<AgentConfigSummary> {
+  if (isTauriRuntime()) {
+    return invoke<AgentConfigSummary>("agent_api_key_delete", { input });
+  }
+  return fallbackBackend.deleteApiKey(input);
+}
+
 export async function decideApproval(
   input: ApprovalDecisionInput,
 ): Promise<ApprovalDecisionOutput> {
@@ -543,9 +789,10 @@ export async function decideApproval(
 export async function subscribeWorkbenchEvents(handlers: {
   onMessageReceived: (message: MessageEnvelope) => void;
   onApprovalUpdated: (approval: ApprovalRequest) => void;
+  onAgentStream: (event: AgentStreamEvent) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) {
-    return () => {};
+    return fallbackBackend.onStream(handlers.onAgentStream);
   }
 
   const unlisteners: UnlistenFn[] = [];
@@ -557,6 +804,11 @@ export async function subscribeWorkbenchEvents(handlers: {
   unlisteners.push(
     await listen<ApprovalRequest>("zenvio://approval/updated", (event) => {
       handlers.onApprovalUpdated(event.payload);
+    }),
+  );
+  unlisteners.push(
+    await listen<AgentStreamEvent>("zenvio://agent/stream", (event) => {
+      handlers.onAgentStream(event.payload);
     }),
   );
 

@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import type { AgentStreamEvent } from "./protocol";
 import { InMemoryWorkbenchBackend } from "./tauri";
 
 describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
   it("bootstraps dual-entity workspace, conversations, approvals, and keyring ref", () => {
-    const backend = new InMemoryWorkbenchBackend();
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
     const snapshot = backend.bootstrap();
 
     expect(snapshot.currentHuman.kind).toBe("human");
@@ -13,10 +14,11 @@ describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
     expect(snapshot.conversations).toHaveLength(3);
     expect(snapshot.approvals.filter((a) => a.status === "pending")).toHaveLength(2);
     expect(snapshot.agentConfig?.apiKeyRef).toBe("zenvio:keyring:llm:default");
+    expect(snapshot.agentConfig?.hasApiKey).toBe(false);
   });
 
   it("enqueues local message into outbox atomically", () => {
-    const backend = new InMemoryWorkbenchBackend();
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
     const out = backend.sendMessage({
       conversationId: "conv_agent_dm",
       senderPrincipalId: "human_lin",
@@ -36,7 +38,7 @@ describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
   });
 
   it("handles edit_and_send with rememberRule and emits outbound message", () => {
-    const backend = new InMemoryWorkbenchBackend();
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
     const decision = backend.decideApproval({
       approvalId: "appr_seed_send_recap",
       decision: "edit_and_send",
@@ -63,5 +65,73 @@ describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
     expect(rejected.approval.status).toBe("rejected");
     expect(rejected.createdRule).toBeNull();
     expect(rejected.emittedMessage).toBeNull();
+  });
+
+  it("saves model config and isolates API key without leaking raw secret into snapshot", () => {
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
+    const secret = "sk-ant-never-leak-into-snapshot";
+
+    const updatedConfig = backend.saveAgentConfig({
+      principalId: "agent_lin",
+      providerKind: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      modelName: "claude-sonnet-4-20250514",
+      systemPrompt: "安静、简洁地协助主人处理协作消息",
+      temperature: 0.4,
+    });
+    expect(updatedConfig.providerKind).toBe("anthropic");
+    expect(updatedConfig.hasApiKey).toBe(false);
+
+    const withKey = backend.setApiKey({ principalId: "agent_lin", apiKey: secret });
+    expect(withKey.hasApiKey).toBe(true);
+
+    // Ensure raw secret never appears anywhere in serialized WorkbenchSnapshot
+    const snapshotJson = JSON.stringify(backend.bootstrap());
+    expect(snapshotJson).not.toContain(secret);
+
+    const cleared = backend.deleteApiKey({ principalId: "agent_lin" });
+    expect(cleared.hasApiKey).toBe(false);
+  });
+
+  it("streams personal agent reply when key is set and emits missing_api_key when unset", async () => {
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
+    const missingEvents: AgentStreamEvent[] = [];
+
+    const unsub1 = backend.onStream((ev) => missingEvents.push(ev));
+    backend.sendAgentChat({ conversationId: "conv_agent_dm", text: "你好" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    unsub1();
+
+    expect(missingEvents).toHaveLength(1);
+    expect(missingEvents[0]?.kind).toBe("error");
+    expect(missingEvents[0]?.errorCode).toBe("missing_api_key");
+
+    // Configure key and stream a full turn
+    backend.setApiKey({ principalId: "agent_lin", apiKey: "sk-preview-valid" });
+    const streamEvents: AgentStreamEvent[] = [];
+    const completedPromise = new Promise<void>((resolve) => {
+      const unsub = backend.onStream((ev) => {
+        streamEvents.push(ev);
+        if (ev.kind === "completed") {
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    const started = backend.sendAgentChat({
+      conversationId: "conv_agent_dm",
+      text: "请整理周三评审议程",
+    });
+    expect(started.userMessage.content.text).toBe("请整理周三评审议程");
+    await completedPromise;
+
+    expect(streamEvents[0]?.kind).toBe("started");
+    const deltas = streamEvents.filter((e) => e.kind === "delta").map((e) => e.delta ?? "");
+    expect(deltas.length).toBeGreaterThanOrEqual(2);
+    const completed = streamEvents[streamEvents.length - 1];
+    expect(completed?.kind).toBe("completed");
+    expect(completed?.message?.senderPrincipalId).toBe("agent_lin");
+    expect(completed?.message?.content.text).toBe(deltas.join(""));
   });
 });

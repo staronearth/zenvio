@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,10 +24,79 @@ pub struct AgentConfigSummary {
     pub base_url: Option<String>,
     pub model_name: String,
     pub api_key_ref: String,
+    pub has_api_key: bool,
     pub system_prompt: String,
     pub temperature: f64,
     pub is_default: bool,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAgentConfigInput {
+    pub principal_id: String,
+    pub provider_kind: LlmProviderKind,
+    pub base_url: Option<String>,
+    pub model_name: String,
+    pub system_prompt: String,
+    pub temperature: f64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetApiKeyInput {
+    pub principal_id: String,
+    pub api_key: String,
+}
+
+impl fmt::Debug for SetApiKeyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetApiKeyInput")
+            .field("principal_id", &self.principal_id)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteApiKeyInput {
+    pub principal_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentChatInput {
+    pub conversation_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentChatStartOutput {
+    pub turn_id: String,
+    pub user_message: MessageEnvelope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStreamEventKind {
+    Started,
+    Delta,
+    Completed,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStreamEvent {
+    pub turn_id: String,
+    pub conversation_id: String,
+    pub kind: AgentStreamEventKind,
+    pub delta: Option<String>,
+    pub message: Option<MessageEnvelope>,
+    pub error: Option<String>,
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,7 +1,17 @@
-import { Activity, Bot, KeyRound, ListChecks, ShieldCheck, Terminal, Wrench } from "lucide-react";
+import {
+  Activity,
+  Bot,
+  KeyRound,
+  ListChecks,
+  Settings,
+  ShieldCheck,
+  Terminal,
+  Wrench,
+} from "lucide-react";
 import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import type {
@@ -24,6 +34,7 @@ interface RightPanelProps {
   mcpServers: McpServerSummary[];
   activeTasks: A2aTask[];
   onDecideApproval: (input: ApprovalDecisionInput) => Promise<void>;
+  onOpenSettings: () => void;
 }
 
 const taskStatusLabels: Record<A2aTask["status"], string> = {
@@ -43,6 +54,7 @@ export function RightPanel({
   mcpServers,
   activeTasks,
   onDecideApproval,
+  onOpenSettings,
 }: RightPanelProps) {
   const [tab, setTab] = useState<"approvals" | "context" | "tools">("approvals");
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
@@ -191,9 +203,15 @@ export function RightPanel({
           <div className="space-y-3.5">
             <Card>
               <CardHeader>
-                <CardTitle className="flex items-center gap-1.5">
-                  <KeyRound className="size-3.5 text-slate-600" />
-                  模型与安全凭据
+                <CardTitle className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5">
+                    <KeyRound className="size-3.5 text-slate-600" />
+                    模型与安全凭据
+                  </span>
+                  <Button type="button" size="sm" variant="outline" onClick={onOpenSettings}>
+                    <Settings />
+                    配置
+                  </Button>
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 text-[11px]">
@@ -210,6 +228,12 @@ export function RightPanel({
                     <div className="flex items-center justify-between">
                       <span className="text-muted-foreground">Model</span>
                       <span className="font-mono text-foreground">{agentConfig.modelName}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-muted-foreground">API Key</span>
+                      <Badge variant={agentConfig.hasApiKey ? "approved" : "pending"}>
+                        {agentConfig.hasApiKey ? "已配置 (Keyring)" : "未配置"}
+                      </Badge>
                     </div>
                     <div className="flex items-center justify-between gap-2">
                       <span className="shrink-0 text-muted-foreground">Keyring Ref</span>

@@ -1,0 +1,198 @@
+export type PrincipalKind = "human" | "personal_agent";
+export type PrincipalStatus = "online" | "idle" | "offline";
+
+export interface Principal {
+  id: string;
+  kind: PrincipalKind;
+  ownerHumanId: string | null;
+  displayName: string;
+  handle: string;
+  avatarUrl: string | null;
+  workspaceId: string;
+  status: PrincipalStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ConversationKind = "agent_dm" | "human_dm" | "group";
+
+export interface Conversation {
+  id: string;
+  kind: ConversationKind;
+  title: string;
+  createdBy: string;
+  lastMessageId: string | null;
+  lastActivityAt: string;
+  createdAt: string;
+  memberIds: string[];
+}
+
+export type MessageType = "text" | "markdown" | "approval_card" | "a2a_task" | "system";
+export type DeliveryState = "local_pending" | "sent" | "delivered" | "failed";
+
+export interface MessageEnvelope {
+  id: string;
+  clientMsgId: string;
+  conversationId: string;
+  senderPrincipalId: string;
+  onBehalfOfHumanId: string | null;
+  replyToMessageId: string | null;
+  msgType: MessageType;
+  content: Record<string, unknown>;
+  serverSeq: number | null;
+  deliveryState: DeliveryState;
+  createdAt: string;
+}
+
+export type OutboxStatus = "queued" | "in_flight" | "acked" | "failed";
+
+export interface OutboxItem {
+  id: string;
+  clientMsgId: string;
+  conversationId: string;
+  payload: Record<string, unknown>;
+  status: OutboxStatus;
+  retryCount: number;
+  nextRetryAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SyncCursor {
+  scope: string;
+  lastSeq: number;
+  updatedAt: string;
+}
+
+export type ApprovalActionType = "send_message" | "mcp_tool_call" | "a2a_delegate";
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "edited_approved"
+  | "rejected"
+  | "auto_approved"
+  | "expired"
+  | "executed"
+  | "failed";
+export type ApprovalDecisionKind = "approve" | "edit_and_send" | "reject";
+
+export interface ApprovalRequest {
+  id: string;
+  conversationId: string;
+  messageId: string | null;
+  agentPrincipalId: string;
+  actionType: ApprovalActionType;
+  targetSummary: string;
+  payload: Record<string, unknown>;
+  editedPayload: Record<string, unknown> | null;
+  rationale: string;
+  status: ApprovalStatus;
+  matchedRuleId: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+}
+
+export interface ApprovalDecisionInput {
+  approvalId: string;
+  decision: ApprovalDecisionKind;
+  editedPayload: Record<string, unknown> | null;
+  rememberRule: boolean;
+  ruleName: string | null;
+}
+
+export type DelegationDecision = "allow" | "deny";
+
+export interface DelegationRule {
+  id: string;
+  ownerHumanId: string;
+  name: string;
+  actionType: ApprovalActionType;
+  scope: Record<string, unknown>;
+  decision: DelegationDecision;
+  enabled: boolean;
+  hitCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type A2aTaskStatus =
+  | "submitted"
+  | "working"
+  | "waiting_approval"
+  | "completed"
+  | "rejected"
+  | "failed";
+
+export interface A2aTask {
+  id: string;
+  initiatorPrincipalId: string;
+  targetAgentId: string;
+  title: string;
+  status: A2aTaskStatus;
+  approvalRequestId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type LlmProviderKind = "openai_compatible" | "anthropic";
+
+export interface AgentConfigSummary {
+  id: string;
+  principalId: string;
+  providerKind: LlmProviderKind;
+  baseUrl: string | null;
+  modelName: string;
+  apiKeyRef: string;
+  systemPrompt: string;
+  temperature: number;
+  isDefault: boolean;
+  updatedAt: string;
+}
+
+export type McpTransport = "stdio" | "http";
+export type McpToolPolicy = "require_approval" | "read_only_auto";
+
+export interface McpServerSummary {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  commandOrUrl: string;
+  defaultToolPolicy: McpToolPolicy;
+  enabled: boolean;
+  status: string;
+}
+
+export interface WorkbenchSnapshot {
+  workspaceName: string;
+  currentHuman: Principal;
+  personalAgent: Principal;
+  principals: Principal[];
+  conversations: Conversation[];
+  messagesByConversation: Record<string, MessageEnvelope[]>;
+  approvals: ApprovalRequest[];
+  delegationRules: DelegationRule[];
+  agentConfig: AgentConfigSummary | null;
+  mcpServers: McpServerSummary[];
+  syncCursor: SyncCursor;
+  outboxPendingCount: number;
+  activeTasks: A2aTask[];
+}
+
+export interface SendMessageInput {
+  conversationId: string;
+  senderPrincipalId: string;
+  text: string;
+  replyToMessageId: string | null;
+}
+
+export interface SendMessageOutput {
+  message: MessageEnvelope;
+  outboxItem: OutboxItem;
+}
+
+export interface ApprovalDecisionOutput {
+  approval: ApprovalRequest;
+  createdRule: DelegationRule | null;
+  emittedMessage: MessageEnvelope | null;
+}

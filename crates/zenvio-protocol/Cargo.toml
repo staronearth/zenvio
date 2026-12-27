@@ -1,0 +1,11 @@
+[package]
+name = "zenvio-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared domain, sync, approval, and A2A protocol types for Zenvio"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

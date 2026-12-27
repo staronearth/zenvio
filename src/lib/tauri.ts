@@ -1,0 +1,568 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+import type {
+  ApprovalDecisionInput,
+  ApprovalDecisionOutput,
+  ApprovalRequest,
+  DelegationRule,
+  MessageEnvelope,
+  OutboxItem,
+  SendMessageInput,
+  SendMessageOutput,
+  WorkbenchSnapshot,
+} from "./protocol";
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" && ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
+  const t0 = "2026-12-27T09:00:00Z";
+  const t1 = "2026-12-27T09:12:00Z";
+  const t2 = "2026-12-27T09:18:00Z";
+  const t3 = "2026-12-27T09:24:00Z";
+  const t4 = "2026-12-27T09:29:00Z";
+
+  const currentHuman = {
+    id: "human_lin",
+    kind: "human" as const,
+    ownerHumanId: null,
+    displayName: "林岚",
+    handle: "@linlan",
+    avatarUrl: null,
+    workspaceId: "ws_zenvio",
+    status: "online" as const,
+    createdAt: t0,
+    updatedAt: t0,
+  };
+
+  const personalAgent = {
+    id: "agent_lin",
+    kind: "personal_agent" as const,
+    ownerHumanId: "human_lin",
+    displayName: "静使 · 林岚",
+    handle: "@agent.linlan",
+    avatarUrl: null,
+    workspaceId: "ws_zenvio",
+    status: "online" as const,
+    createdAt: t0,
+    updatedAt: t0,
+  };
+
+  const principals = [
+    currentHuman,
+    personalAgent,
+    {
+      id: "human_chen",
+      kind: "human" as const,
+      ownerHumanId: null,
+      displayName: "陈序",
+      handle: "@chenxu",
+      avatarUrl: null,
+      workspaceId: "ws_zenvio",
+      status: "online" as const,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+    {
+      id: "agent_chen",
+      kind: "personal_agent" as const,
+      ownerHumanId: "human_chen",
+      displayName: "静使 · 陈序",
+      handle: "@agent.chenxu",
+      avatarUrl: null,
+      workspaceId: "ws_zenvio",
+      status: "online" as const,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+    {
+      id: "human_shen",
+      kind: "human" as const,
+      ownerHumanId: null,
+      displayName: "沈微",
+      handle: "@shenwei",
+      avatarUrl: null,
+      workspaceId: "ws_zenvio",
+      status: "idle" as const,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+    {
+      id: "agent_shen",
+      kind: "personal_agent" as const,
+      ownerHumanId: "human_shen",
+      displayName: "静使 · 沈微",
+      handle: "@agent.shenwei",
+      avatarUrl: null,
+      workspaceId: "ws_zenvio",
+      status: "online" as const,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+  ];
+
+  return {
+    workspaceName: "Zenvio 静使",
+    currentHuman,
+    personalAgent,
+    principals,
+    conversations: [
+      {
+        id: "conv_agent_dm",
+        kind: "agent_dm",
+        title: "我的静使",
+        createdBy: "human_lin",
+        lastMessageId: "msg_seed_2",
+        lastActivityAt: t3,
+        createdAt: t0,
+        memberIds: ["human_lin", "agent_lin"],
+      },
+      {
+        id: "conv_group_rnd",
+        kind: "group",
+        title: "产品研发协同群",
+        createdBy: "human_lin",
+        lastMessageId: "msg_seed_5",
+        lastActivityAt: t4,
+        createdAt: t0,
+        memberIds: [
+          "human_lin",
+          "agent_lin",
+          "human_chen",
+          "agent_chen",
+          "human_shen",
+          "agent_shen",
+        ],
+      },
+      {
+        id: "conv_dm_chen",
+        kind: "human_dm",
+        title: "陈序",
+        createdBy: "human_lin",
+        lastMessageId: "msg_seed_6",
+        lastActivityAt: t2,
+        createdAt: t0,
+        memberIds: ["human_lin", "human_chen"],
+      },
+    ],
+    messagesByConversation: {
+      conv_agent_dm: [
+        {
+          id: "msg_seed_1",
+          clientMsgId: "cmsg_seed_1",
+          conversationId: "conv_agent_dm",
+          senderPrincipalId: "agent_lin",
+          onBehalfOfHumanId: "human_lin",
+          replyToMessageId: null,
+          msgType: "markdown",
+          content: {
+            text: "早上好，林岚。已为你静默整理今日 3 条跨群同步：\n1. 陈序确认 M1 协议层与 SQLite 迁移方案已定稿。\n2. 沈微建议将周三架构评审提前至 15:00。\n3. 我已起草一条群同步回复，等待你的审批确认。",
+          },
+          serverSeq: 1,
+          deliveryState: "delivered",
+          createdAt: t1,
+        },
+        {
+          id: "msg_seed_2",
+          clientMsgId: "cmsg_seed_2",
+          conversationId: "conv_agent_dm",
+          senderPrincipalId: "agent_lin",
+          onBehalfOfHumanId: "human_lin",
+          replyToMessageId: null,
+          msgType: "approval_card",
+          content: {
+            approvalId: "appr_seed_send_recap",
+            text: "建议向「产品研发协同群」发送 M1 评审时间与交付确认草稿。",
+          },
+          serverSeq: 2,
+          deliveryState: "delivered",
+          createdAt: t3,
+        },
+      ],
+      conv_group_rnd: [
+        {
+          id: "msg_seed_3",
+          clientMsgId: "cmsg_seed_3",
+          conversationId: "conv_group_rnd",
+          senderPrincipalId: "human_chen",
+          onBehalfOfHumanId: null,
+          replyToMessageId: null,
+          msgType: "text",
+          content: {
+            text: "各位，zenvio-protocol 的消息信封和 SQLite Schema 已经按架构文档对齐，周三下午评审前需要确认桌面三栏审批卡片的交互细节。",
+          },
+          serverSeq: 3,
+          deliveryState: "delivered",
+          createdAt: t1,
+        },
+        {
+          id: "msg_seed_4",
+          clientMsgId: "cmsg_seed_4",
+          conversationId: "conv_group_rnd",
+          senderPrincipalId: "agent_chen",
+          onBehalfOfHumanId: "human_chen",
+          replyToMessageId: null,
+          msgType: "text",
+          content: {
+            text: "已同步整理本群近 24 小时待确认事项：1) 三栏审批卡片双向状态同步；2) MCP stdio 写入类工具默认拦截策略。",
+          },
+          serverSeq: 4,
+          deliveryState: "delivered",
+          createdAt: t2,
+        },
+        {
+          id: "msg_seed_5",
+          clientMsgId: "cmsg_seed_5",
+          conversationId: "conv_group_rnd",
+          senderPrincipalId: "agent_lin",
+          onBehalfOfHumanId: "human_lin",
+          replyToMessageId: null,
+          msgType: "approval_card",
+          content: {
+            approvalId: "appr_seed_mcp_doc",
+            text: "建议调用 enterprise-docs-mcp 创建周三评审议程文档。",
+          },
+          serverSeq: 5,
+          deliveryState: "delivered",
+          createdAt: t4,
+        },
+      ],
+      conv_dm_chen: [
+        {
+          id: "msg_seed_6",
+          clientMsgId: "cmsg_seed_6",
+          conversationId: "conv_dm_chen",
+          senderPrincipalId: "human_chen",
+          onBehalfOfHumanId: null,
+          replyToMessageId: null,
+          msgType: "text",
+          content: {
+            text: "本地优先的 outbox 幂等重放测试跑通了，稍后我们可以直接接上 zenvio-server 的 WebSocket 网关。",
+          },
+          serverSeq: 6,
+          deliveryState: "delivered",
+          createdAt: t2,
+        },
+      ],
+    },
+    approvals: [
+      {
+        id: "appr_seed_send_recap",
+        conversationId: "conv_agent_dm",
+        messageId: "msg_seed_2",
+        agentPrincipalId: "agent_lin",
+        actionType: "send_message",
+        targetSummary: "产品研发协同群 (@channel)",
+        payload: {
+          targetConversationId: "conv_group_rnd",
+          text: "收到，周三 15:00 评审 M1 桌面工作台与 Approval Gate 交互；我这边会提前把 SQLite 与三栏审批卡片的验收清单放到群里。",
+        },
+        editedPayload: null,
+        rationale: "代表你向「产品研发协同群」外发消息，依据默认安全策略需你确认后投递 Outbox。",
+        status: "pending",
+        matchedRuleId: null,
+        decidedAt: null,
+        createdAt: t3,
+      },
+      {
+        id: "appr_seed_mcp_doc",
+        conversationId: "conv_group_rnd",
+        messageId: "msg_seed_5",
+        agentPrincipalId: "agent_lin",
+        actionType: "mcp_tool_call",
+        targetSummary: "enterprise-docs-mcp / docs.create_note",
+        payload: {
+          server: "enterprise-docs-mcp",
+          tool: "docs.create_note",
+          arguments: {
+            space: "Zenvio-RND",
+            title: "M1 架构与审批流评审议程",
+            visibility: "team",
+          },
+        },
+        editedPayload: null,
+        rationale:
+          "该 MCP 工具会在企业文档库写入新页面，属于有副作用的外部工具调用，默认需要主人审批。",
+        status: "pending",
+        matchedRuleId: null,
+        decidedAt: null,
+        createdAt: t4,
+      },
+    ],
+    delegationRules: [
+      {
+        id: "rule_readonly_calendar",
+        ownerHumanId: "human_lin",
+        name: "允许只读查询日历空闲时段",
+        actionType: "mcp_tool_call",
+        scope: { server: "calendar-mcp", mode: "read_only" },
+        decision: "allow",
+        enabled: true,
+        hitCount: 3,
+        createdAt: t0,
+        updatedAt: t0,
+      },
+    ],
+    agentConfig: {
+      id: "cfg_default",
+      principalId: "agent_lin",
+      providerKind: "openai_compatible",
+      baseUrl: "https://api.openai.com/v1",
+      modelName: "gpt-4.1-mini",
+      apiKeyRef: "zenvio:keyring:llm:default",
+      systemPrompt:
+        "你是林岚的个人静使（Personal Agent）。保持安静、克制、清晰，所有外发消息和写操作工具必须先经审批门禁。",
+      temperature: 0.3,
+      isDefault: true,
+      updatedAt: t0,
+    },
+    mcpServers: [
+      {
+        id: "mcp_calendar",
+        name: "calendar-mcp",
+        transport: "stdio",
+        commandOrUrl: "npx -y @zenvio/mcp-calendar",
+        defaultToolPolicy: "read_only_auto",
+        enabled: true,
+        status: "configured",
+      },
+      {
+        id: "mcp_docs",
+        name: "enterprise-docs-mcp",
+        transport: "http",
+        commandOrUrl: "https://mcp.internal.zenvio.local/docs",
+        defaultToolPolicy: "require_approval",
+        enabled: true,
+        status: "configured",
+      },
+    ],
+    syncCursor: {
+      scope: "workspace:ws_zenvio",
+      lastSeq: 6,
+      updatedAt: t4,
+    },
+    outboxPendingCount: 0,
+    activeTasks: [
+      {
+        id: "a2a_sync_review",
+        initiatorPrincipalId: "agent_lin",
+        targetAgentId: "agent_chen",
+        title: "与 静使 · 陈序 协调周三 M1 评审议程",
+        status: "waiting_approval",
+        approvalRequestId: "appr_seed_send_recap",
+        createdAt: "2026-12-27T09:20:00Z",
+        updatedAt: t3,
+      },
+      {
+        id: "a2a_digest_daily",
+        initiatorPrincipalId: "agent_lin",
+        targetAgentId: "agent_shen",
+        title: "汇总跨群未读上下文并静默归档",
+        status: "working",
+        approvalRequestId: null,
+        createdAt: "2026-12-27T09:05:00Z",
+        updatedAt: t1,
+      },
+    ],
+  };
+}
+
+export class InMemoryWorkbenchBackend {
+  private snapshot: WorkbenchSnapshot;
+  private counter = 1;
+
+  constructor(initial?: WorkbenchSnapshot) {
+    this.snapshot = initial ?? createFallbackWorkbenchSnapshot();
+  }
+
+  bootstrap(): WorkbenchSnapshot {
+    return structuredClone(this.snapshot);
+  }
+
+  sendMessage(input: SendMessageInput): SendMessageOutput {
+    const trimmed = input.text.trim();
+    if (!trimmed) {
+      throw new Error("message text cannot be empty");
+    }
+
+    const now = new Date().toISOString();
+    const seqId = this.counter++;
+    const msgId = `msg_local_${seqId}`;
+    const clientMsgId = `cmsg_local_${seqId}`;
+    const sender = this.snapshot.principals.find((p) => p.id === input.senderPrincipalId);
+
+    const message: MessageEnvelope = {
+      id: msgId,
+      clientMsgId,
+      conversationId: input.conversationId,
+      senderPrincipalId: input.senderPrincipalId,
+      onBehalfOfHumanId: sender?.ownerHumanId ?? null,
+      replyToMessageId: input.replyToMessageId,
+      msgType: "text",
+      content: { text: trimmed },
+      serverSeq: null,
+      deliveryState: "local_pending",
+      createdAt: now,
+    };
+
+    const outboxItem: OutboxItem = {
+      id: `out_local_${seqId}`,
+      clientMsgId,
+      conversationId: input.conversationId,
+      payload: {
+        messageId: msgId,
+        clientMsgId,
+        conversationId: input.conversationId,
+        senderPrincipalId: input.senderPrincipalId,
+        content: message.content,
+      },
+      status: "queued",
+      retryCount: 0,
+      nextRetryAt: null,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const list = this.snapshot.messagesByConversation[input.conversationId] ?? [];
+    this.snapshot.messagesByConversation[input.conversationId] = [...list, message];
+    this.snapshot.outboxPendingCount += 1;
+
+    const conv = this.snapshot.conversations.find((c) => c.id === input.conversationId);
+    if (conv) {
+      conv.lastMessageId = msgId;
+      conv.lastActivityAt = now;
+    }
+
+    return {
+      message: structuredClone(message),
+      outboxItem: structuredClone(outboxItem),
+    };
+  }
+
+  decideApproval(input: ApprovalDecisionInput): ApprovalDecisionOutput {
+    const existing = this.snapshot.approvals.find((a) => a.id === input.approvalId);
+    if (!existing) {
+      throw new Error(`approval ${input.approvalId} not found`);
+    }
+
+    const now = new Date().toISOString();
+    const statusMap = {
+      approve: "approved",
+      edit_and_send: "edited_approved",
+      reject: "rejected",
+    } as const;
+
+    existing.status = statusMap[input.decision];
+    existing.decidedAt = now;
+    existing.editedPayload =
+      input.decision === "edit_and_send" ? structuredClone(input.editedPayload) : null;
+
+    let createdRule: DelegationRule | null = null;
+    if (input.rememberRule && input.decision !== "reject") {
+      const ruleId = `rule_local_${this.counter++}`;
+      createdRule = {
+        id: ruleId,
+        ownerHumanId: this.snapshot.currentHuman.id,
+        name: input.ruleName?.trim() || `允许自动执行：${existing.targetSummary}`,
+        actionType: existing.actionType,
+        scope: {
+          targetSummary: existing.targetSummary,
+          actionType: existing.actionType,
+        },
+        decision: "allow",
+        enabled: true,
+        hitCount: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      existing.matchedRuleId = ruleId;
+      this.snapshot.delegationRules = [createdRule, ...this.snapshot.delegationRules];
+    }
+
+    let emittedMessage: MessageEnvelope | null = null;
+    if (
+      (input.decision === "approve" || input.decision === "edit_and_send") &&
+      existing.actionType === "send_message"
+    ) {
+      const effectivePayload = existing.editedPayload ?? existing.payload;
+      const targetConv =
+        typeof effectivePayload.targetConversationId === "string"
+          ? effectivePayload.targetConversationId
+          : existing.conversationId;
+      const text = typeof effectivePayload.text === "string" ? effectivePayload.text.trim() : "";
+
+      if (text) {
+        const sent = this.sendMessage({
+          conversationId: targetConv,
+          senderPrincipalId: existing.agentPrincipalId,
+          text,
+          replyToMessageId: null,
+        });
+        emittedMessage = sent.message;
+      }
+    }
+
+    return {
+      approval: structuredClone(existing),
+      createdRule: createdRule ? structuredClone(createdRule) : null,
+      emittedMessage: emittedMessage ? structuredClone(emittedMessage) : null,
+    };
+  }
+}
+
+const fallbackBackend = new InMemoryWorkbenchBackend();
+
+export async function bootstrapWorkbench(): Promise<WorkbenchSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<WorkbenchSnapshot>("workbench_bootstrap");
+  }
+  return fallbackBackend.bootstrap();
+}
+
+export async function sendMessage(input: SendMessageInput): Promise<SendMessageOutput> {
+  if (isTauriRuntime()) {
+    return invoke<SendMessageOutput>("message_send", { input });
+  }
+  return fallbackBackend.sendMessage(input);
+}
+
+export async function decideApproval(
+  input: ApprovalDecisionInput,
+): Promise<ApprovalDecisionOutput> {
+  if (isTauriRuntime()) {
+    return invoke<ApprovalDecisionOutput>("approval_decide", { input });
+  }
+  return fallbackBackend.decideApproval(input);
+}
+
+export async function subscribeWorkbenchEvents(handlers: {
+  onMessageReceived: (message: MessageEnvelope) => void;
+  onApprovalUpdated: (approval: ApprovalRequest) => void;
+}): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+
+  const unlisteners: UnlistenFn[] = [];
+  unlisteners.push(
+    await listen<MessageEnvelope>("zenvio://message/received", (event) => {
+      handlers.onMessageReceived(event.payload);
+    }),
+  );
+  unlisteners.push(
+    await listen<ApprovalRequest>("zenvio://approval/updated", (event) => {
+      handlers.onApprovalUpdated(event.payload);
+    }),
+  );
+
+  return () => {
+    for (const unlisten of unlisteners) {
+      unlisten();
+    }
+  };
+}

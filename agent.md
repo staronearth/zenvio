@@ -7,57 +7,61 @@
 - **设计权威文档（Source of Truth）**：
   - 系统架构与领域模型：[docs/architecture.md](./docs/architecture.md)
   - v0.1 MVP 里程碑与非目标：[docs/mvp-plan.md](./docs/mvp-plan.md)
-- **当前阶段**：已完成 **M0（工程初始化与架构定稿）**，基础前后端工程已联通并验证通过；后续功能按 `docs/mvp-plan.md` 中的 M1–M4 逐步落地。
+- **当前阶段**：已完成 **M0（工程初始化与架构定稿）** 与 **M1（Cargo Workspace + SQLite 本地存储 + 三栏 UI 工作台骨架）**；后续功能按 `docs/mvp-plan.md` 中的 M2–M4 逐步落地。
 
 ## 技术栈（已定稿）
 
-- **桌面端与后端**：**Rust + Tauri v2**（`src-tauri/`），采用 **Local-First（SQLite 本地优先 + 离线 Outbox）** 搭配轻量 Rust 中继同步服务（WebSocket 实时收发 + REST 单调 `seq` 增量同步）。
-  - _规划中的 Cargo Workspace（M1 引入）_：根 `Cargo.toml` 统一管理 `src-tauri/`、`crates/zenvio-protocol`（共享协议/A2A/审批类型）与 `crates/zenvio-server`（轻量中继同步后端）。
-- **前端工具链与框架**：**Vite+ (`vp`)**（VoidZero 统一前端工具链，覆盖 Vite/Rolldown、Vitest、Oxlint、Oxfmt 与 Vite Task）+ **React 19 + TypeScript**。
-  - _规划中的 UI 层（M1 引入）_：**Tailwind CSS v4 + shadcn/ui**，构建三栏极简（“静”）企业 IM 工作台（左栏导航/会话/目录、中栏消息流与内嵌审批卡片、右栏静使上下文/待审批/MCP 工具状态）。
+- **桌面端与后端**：**Rust Cargo Workspace + Tauri v2**（根 `Cargo.toml` 统一管理 `crates/zenvio-protocol`、`crates/zenvio-server` 与 `src-tauri/`），采用 **Local-First（bundled SQLite + 离线 Outbox）** 搭配轻量 Rust 中继同步服务（Axum + Tokio WebSocket 实时收发 + REST 单调 `seq` 增量同步）。
+- **前端工具链与框架**：**Vite+ (`vp`)**（VoidZero 统一前端工具链，覆盖 Vite/Rolldown、Vitest、Oxlint、Oxfmt 与 Vite Task）+ **React 19 + TypeScript** + **Tailwind CSS v4 + shadcn/ui**，构建三栏极简（“静”）企业 IM 工作台（左栏导航/会话/目录、中栏消息流与内嵌审批卡片、右栏静使上下文/待审批/MCP 工具状态）。
 - **Agent 运行时与扩展（M2/M4 引入）**：Rust 原生对话循环 + `LlmProvider`（OpenAI-compatible 与直连 Anthropic）+ MCP 客户端（stdio / HTTP）+ A2A 协议抽象（v0.1 聚焦本地/工作区内多 Agent 协同，远端联邦延后至 Phase 2）。
 - **安全与密钥（v0.1）**：轻量账号 / Workspace Token + TLS；API Keys 与敏感凭据统一存储在操作系统钥匙串（OS `keyring`）。
 
 ## 仓库目录结构
 
-> 注意区分 **当前已存在（M0）** 与 **规划中（M1+）** 的路径，严禁假设规划中的目录或 crate 已经存在。
-
-### 当前已初始化（M0）
-
 ```text
 .
-├── agent.md                 # AI Agent 开发与协作指南
-├── README.md                # 项目简介
+├── Cargo.toml                         # Rust Cargo Workspace 根配置
+├── Cargo.lock                         # Workspace 共享依赖锁文件
+├── agent.md                           # AI Agent 开发与协作指南
+├── README.md                          # 项目简介
 ├── docs/
-│   ├── architecture.md      # 系统架构、数据模型、同步与审批门禁设计
-│   └── mvp-plan.md          # v0.1 MVP 里程碑计划与 Phase 2 Backlog
-├── index.html               # 前端入口 HTML
-├── package.json             # 前端依赖与脚本（npm + vite-plus + Tauri CLI）
-├── package-lock.json        # npm 锁文件
-├── tsconfig.json            # TypeScript 根配置
-├── tsconfig.app.json        # 前端应用 TypeScript 配置（src/）
-├── tsconfig.node.json       # Vite 配置 TypeScript 配置（vite.config.ts）
-├── vite.config.ts           # Vite+ 统一配置（含 Tauri 1420 端口与 fmt/lint 规则）
-├── public/                  # 静态资源（favicon.svg、icons.svg）
-├── src/                     # React + TypeScript 前端源码
-└── src-tauri/               # Rust + Tauri v2 桌面端后端（package: zenvio, lib: zenvio_lib）
-    ├── Cargo.toml
-    ├── Cargo.lock
-    ├── build.rs
-    ├── tauri.conf.json      # productName: Zenvio, identifier: com.staronearth.zenvio
-    ├── capabilities/
-    ├── icons/
-    └── src/
-        ├── main.rs
-        └── lib.rs
+│   ├── architecture.md                # 系统架构、数据模型、同步与审批门禁设计
+│   └── mvp-plan.md                    # v0.1 MVP 里程碑计划与 Phase 2 Backlog
+├── crates/
+│   ├── zenvio-protocol/               # 共享领域、同步、审批、A2A 与工作台协议类型
+│   └── zenvio-server/                 # 轻量 Rust 中继与增量同步后端（Axum + WS + REST）
+├── src-tauri/                         # Tauri v2 桌面端后端（package: zenvio, lib: zenvio_lib）
+│   ├── Cargo.toml
+│   ├── build.rs
+│   ├── tauri.conf.json                # productName: Zenvio, identifier: com.staronearth.zenvio
+│   ├── capabilities/
+│   ├── icons/
+│   └── src/
+│       ├── main.rs                    # 桌面端入口
+│       ├── lib.rs                     # Tauri 启动、SQLite 初始化与 IPC 注册
+│       ├── commands.rs                # Tauri IPC 命令与事件发射
+│       └── db/mod.rs                  # bundled SQLite 迁移、种子数据与仓储层
+├── index.html                         # 前端入口 HTML
+├── package.json                       # 前端依赖与脚本（npm + vite-plus + Tailwind v4 + Tauri CLI）
+├── package-lock.json                  # npm 锁文件
+├── tsconfig.json                      # TypeScript 根配置
+├── tsconfig.app.json                  # 前端应用 TypeScript 配置（含 @/* 路径别名）
+├── tsconfig.node.json                 # Vite 配置 TypeScript 配置
+├── vite.config.ts                     # Vite+ 统一配置（Tailwind v4、Tauri 1420 端口、fmt/lint 规则）
+├── public/                            # 静态资源
+└── src/                               # React 19 + TypeScript + Tailwind v4 前端源码
+    ├── main.tsx
+    ├── index.css                      # Tailwind CSS v4 入口与极简色板变量
+    ├── App.tsx                        # 三栏工作台容器与 Tauri IPC 状态同步
+    ├── lib/
+    │   ├── protocol.ts                # 与 zenvio-protocol 对齐的 TS 协议类型
+    │   ├── tauri.ts                   # Tauri IPC 封装与非 Webview 内存回退层
+    │   ├── utils.ts                   # cn() 样式合并工具
+    │   └── workbench.test.ts          # 工作台核心交互与回退逻辑单元测试
+    └── components/
+        ├── ui/                        # shadcn/ui 基础组件（Button/Badge/Card/Input/Textarea/Separator）
+        └── workbench/                 # 三栏工作台组件（LeftSidebar/CenterStream/RightPanel/ApprovalCard）
 ```
-
-### 规划新增（M1 起）
-
-- 根目录 `Cargo.toml`（Cargo Workspace）
-- `crates/zenvio-protocol/`（共享消息、双实体、审批、A2A 与同步协议）
-- `crates/zenvio-server/`（轻量 Rust WebSocket + REST 中继同步服务）
-- 前端 Tailwind CSS v4 与 shadcn/ui 配置及三栏工作台组件目录
 
 ## 核心架构不变量（必须遵守）
 
@@ -77,6 +81,15 @@
 
 > 说明：若本机已全局安装 `vp`，可直接运行 `vp ...`；若未全局安装，可通过 `npm run <script>` 或 `npx vp ...` 调用项目内安装的 `vite-plus`。
 
+### Rust Workspace 与后端
+
+- 全工作区编译检查（`zenvio-protocol`、`zenvio-server`、`src-tauri`）：
+  - `cargo check --workspace`
+- 全工作区单元测试与集成测试：
+  - `cargo test --workspace`
+- 启动本地中继同步服务（默认监听 `127.0.0.1:8787`）：
+  - `cargo run -p zenvio-server`
+
 ### 前端开发与检查
 
 - 启动前端开发服务器（监听 `http://localhost:1420`，`strictPort: true`）：
@@ -88,13 +101,11 @@
   - `npm run fmt`（`vp fmt`）
 - 生产构建（先执行 `tsc -b`，再执行 `vp build` 输出至 `dist/`）：
   - `npm run build`
-- 运行测试（Vitest / `vp test`）：
-  - `npx vp test --run --passWithNoTests`（已有测试文件后可直接运行 `npm run test` / `vp test`）
+- 运行前端单元测试（Vitest / `vp test`）：
+  - `npx vp test --run`
 
-### Tauri 桌面端与 Rust 后端
+### Tauri 桌面端
 
-- 检查 Rust 后端编译：
-  - `cd src-tauri && cargo check`
 - 启动 Tauri 桌面端开发模式（自动触发 `beforeDevCommand: "npm run dev"` 并连接 `http://localhost:1420`）：
   - `npm run tauri dev` 或 `npx vp run tauri dev`（若已安装全局 `vp`：`vp run tauri dev`）
 - 构建 Tauri 桌面端发布包（自动触发 `beforeBuildCommand: "npm run build"` 并打包 `../dist`）：
@@ -103,5 +114,5 @@
 ## Agent 协作规范
 
 1. **先读权威文档再动手**：开始功能开发前，先核对 `docs/architecture.md` 与 `docs/mvp-plan.md` 中的设计约束、协议字段和里程碑边界。
-2. **遵循 Vite+ 统一配置**：前端构建、格式化（`fmt`）、检查（`lint`）与测试配置集中维护在 `vite.config.ts` 中（已对 `src-tauri/**` 配置忽略规则），避免散落额外 ESLint/Prettier 配置文件。
-3. **保持改动最小且可验证**：每次改动聚焦当前任务；前端或文档改动后运行 `npm run check`（代码改动补充 `npm run build`），Rust 后端改动后在 `src-tauri/` 运行 `cargo check`（后续 Workspace 建立后运行 `cargo check --workspace` / `cargo test --workspace`）。
+2. **遵循 Vite+ 统一配置**：前端构建、格式化（`fmt`）、检查（`lint`）与测试配置集中维护在 `vite.config.ts` 中（已对 `src-tauri/**`、`crates/**`、`target/**` 配置忽略规则），避免散落额外 ESLint/Prettier 配置文件。
+3. **保持改动最小且可验证**：每次改动聚焦当前任务；改动后运行 `cargo check --workspace`、`cargo test --workspace`、`npm run check`、`npx vp test --run` 与 `npm run build` 验证。

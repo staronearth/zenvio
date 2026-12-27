@@ -1,0 +1,21 @@
+[package]
+name = "zenvio-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Lightweight Rust WebSocket relay and incremental sync backend for Zenvio"
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zenvio-protocol.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

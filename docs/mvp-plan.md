@@ -7,13 +7,13 @@
 
 ## 里程碑总览
 
-| 里程碑 | 主题                                                          | 状态       | 核心产出                                                                                             |
-| ------ | ------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------- |
-| **M0** | 工程初始化与架构定稿                                          | **已完成** | Tauri v2 + Vite+ (`vp`) + React 19 + TS 脚手架、`agent.md`、架构与 MVP 文档                          |
-| **M1** | Cargo Workspace + SQLite 本地存储 + 三栏 UI 骨架              | 待开始     | 单仓 Cargo Workspace、`zenvio-protocol`、SQLite 迁移与仓储层、Tailwind CSS v4 + shadcn/ui 三栏工作台 |
-| **M2** | 个人 Agent 对话闭环 + LLM Provider + OS Keyring               | 待开始     | `LlmProvider`（OpenAI-compatible / Anthropic）、流式对话、OS Keyring 密钥管理、静使设置面板          |
-| **M3** | 轻量中继同步服务 + WebSocket/REST 同步 + 联系人与群组         | 待开始     | `zenvio-server`、WSS 实时收发、REST 增量 `seq` 同步、本地 Outbox 离线重放、私聊与群聊                |
-| **M4** | 多 Agent 协同 + 审批门禁/规则委托 + MCP 工具接入 + 端到端验证 | 待开始     | Approval Gate + 委托规则引擎、双向同步审批卡片、MCP（stdio / HTTP）桥接、A2A 本地协同与 E2E 验收     |
+| 里程碑 | 主题                                                          | 状态       | 核心产出                                                                                                                   |
+| ------ | ------------------------------------------------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------- |
+| **M0** | 工程初始化与架构定稿                                          | **已完成** | Tauri v2 + Vite+ (`vp`) + React 19 + TS 脚手架、`agent.md`、架构与 MVP 文档                                                |
+| **M1** | Cargo Workspace + SQLite 本地存储 + 三栏 UI 骨架              | **已完成** | 单仓 Cargo Workspace、`zenvio-protocol`、`zenvio-server` 骨架、SQLite 迁移与仓储层、Tailwind CSS v4 + shadcn/ui 三栏工作台 |
+| **M2** | 个人 Agent 对话闭环 + LLM Provider + OS Keyring               | 待开始     | `LlmProvider`（OpenAI-compatible / Anthropic）、流式对话、OS Keyring 密钥管理、静使设置面板                                |
+| **M3** | 轻量中继同步服务 + WebSocket/REST 同步 + 联系人与群组         | 待开始     | `zenvio-server`、WSS 实时收发、REST 增量 `seq` 同步、本地 Outbox 离线重放、私聊与群聊                                      |
+| **M4** | 多 Agent 协同 + 审批门禁/规则委托 + MCP 工具接入 + 端到端验证 | 待开始     | Approval Gate + 委托规则引擎、双向同步审批卡片、MCP（stdio / HTTP）桥接、A2A 本地协同与 E2E 验收                           |
 
 ---
 
@@ -32,7 +32,7 @@
 
 ---
 
-### M1：Cargo Workspace + SQLite 本地存储 + 三栏 UI 骨架
+### M1：Cargo Workspace + SQLite 本地存储 + 三栏 UI 骨架（已完成）
 
 - **目标**：建立单仓多 crate 结构、本地优先数据层与“静”风格三栏桌面工作台骨架，打通 Tauri IPC。
 - **核心范围**：
@@ -43,9 +43,9 @@
 - **关键文件 / Crate**：
   - `Cargo.toml`（Workspace root）
   - `crates/zenvio-protocol/src/*`
-  - `crates/zenvio-server/Cargo.toml`（骨架）
-  - `src-tauri/src/db/*`、`src-tauri/src/commands/*`
-  - `src/components/layout/*`、`src/components/ui/*`、`src/lib/tauri.ts`
+  - `crates/zenvio-server/src/*`（WebSocket / REST 同步骨架）
+  - `src-tauri/src/db/mod.rs`、`src-tauri/src/commands.rs`
+  - `src/components/workbench/*`、`src/components/ui/*`、`src/lib/{protocol.ts,tauri.ts}`
 - **出口标准与验证命令**：
   - `cargo check --workspace` 与 `cargo test --workspace` 通过（覆盖 SQLite 迁移与 CRUD 单元测试）。
   - `npm run check` 与 `npm run build` 通过。

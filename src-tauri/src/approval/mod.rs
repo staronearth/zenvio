@@ -1,11 +1,11 @@
 use serde_json::{json, Value};
 use zenvio_protocol::{
     A2aTaskStatus, ApprovalActionType, ApprovalDecisionInput, ApprovalDecisionKind,
-    ApprovalDecisionOutput, ApprovalStatus, DelegationDecision, ProposalOutcome,
-    ProposeActionInput, SendMessageInput,
+    ApprovalDecisionOutput, ApprovalStatus, DelegationDecision, McpToolPolicy, ProposalOutcome,
+    ProposeActionInput,
 };
 
-use crate::db::Database;
+use crate::db::{AuditedApprovalInput, Database};
 use crate::mcp::McpManager;
 use crate::secrets::SecretStore;
 use crate::sync::SyncEngine;
@@ -28,6 +28,7 @@ impl ApprovalGateEngine {
                     .find(|p| p.id == input.agent_principal_id)
                     .and_then(|p| p.owner_human_id)
             })
+            .or_else(|| db.get_active_human_id().ok())
             .unwrap_or_else(|| "human_lin".to_string());
 
         let matched = db
@@ -39,22 +40,22 @@ impl ApprovalGateEngine {
             )
             .map_err(|e| e.to_string())?;
 
-        if let Some(rule) = matched {
-            let _ = db.increment_rule_hit_count(&rule.id);
-
+        // Check explicit Deny first (always takes priority over Allow or ReadOnlyAuto)
+        if let Some(ref rule) = matched {
             if rule.decision == DelegationDecision::Deny {
+                let _ = db.increment_rule_hit_count(&rule.id);
                 let approval = db
-                    .create_audited_approval(
-                        &input.conversation_id,
-                        &input.agent_principal_id,
-                        input.action_type,
-                        &input.target_summary,
-                        input.payload,
-                        &format!("{}（命中拒绝规则：{}）", input.rationale, rule.name),
-                        ApprovalStatus::Rejected,
-                        Some(rule.id),
-                        None,
-                    )
+                    .create_audited_approval(AuditedApprovalInput {
+                        conversation_id: &input.conversation_id,
+                        agent_principal_id: &input.agent_principal_id,
+                        action_type: input.action_type,
+                        target_summary: &input.target_summary,
+                        payload: input.payload,
+                        rationale: &format!("{}（命中拒绝规则：{}）", input.rationale, rule.name),
+                        status: ApprovalStatus::Rejected,
+                        matched_rule_id: Some(rule.id.clone()),
+                        execution_result: None,
+                    })
                     .map_err(|e| e.to_string())?;
                 return Ok(ProposalOutcome {
                     approval,
@@ -64,8 +65,50 @@ impl ApprovalGateEngine {
                     tool_output: None,
                 });
             }
+        }
 
-            // Auto-approved via active whitelist delegation rule!
+        // Determine if auto-approved via explicit Allow delegation rule or server ReadOnlyAuto policy
+        let auto_reason: Option<(String, Option<String>)> = if let Some(rule) = matched {
+            let _ = db.increment_rule_hit_count(&rule.id);
+            Some((format!("命中委托规则：{}", rule.name), Some(rule.id)))
+        } else if input.action_type == ApprovalActionType::McpToolCall {
+            let is_read_only = input
+                .payload
+                .get("readOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_read_only {
+                let server_key = input
+                    .payload
+                    .get("serverId")
+                    .or_else(|| input.payload.get("server"))
+                    .and_then(Value::as_str);
+                if let Some(sid) = server_key {
+                    if let Ok(server) = db.get_mcp_server(sid, secrets) {
+                        if server.enabled
+                            && server.default_tool_policy == McpToolPolicy::ReadOnlyAuto
+                        {
+                            Some((
+                                format!("命中只读自动放行策略：{}", server.name),
+                                None,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((reason_label, matched_rule_id)) = auto_reason {
             let mut emitted_message = None;
             let mut tool_output = None;
             let mut final_status = ApprovalStatus::AutoApproved;
@@ -87,14 +130,16 @@ impl ApprovalGateEngine {
                         .to_string();
                     if !text.is_empty() {
                         let sent = db
-                            .send_local_message(SendMessageInput {
-                                conversation_id: target_conv,
-                                sender_principal_id: input.agent_principal_id.clone(),
-                                text,
-                                reply_to_message_id: None,
-                            })
+                            .send_approved_agent_message(
+                                &target_conv,
+                                &input.agent_principal_id,
+                                &text,
+                                None,
+                            )
                             .map_err(|e| e.to_string())?;
-                        sync.notify_outbox_ready();
+                        if sent.outbox_item.is_some() {
+                            sync.notify_outbox_ready();
+                        }
                         emitted_message = Some(sent.message);
                         final_status = ApprovalStatus::Executed;
                     }
@@ -106,11 +151,19 @@ impl ApprovalGateEngine {
                         .await
                     {
                         Ok(out) => {
-                            tool_output = Some(out);
+                            let scrubbed =
+                                mcp.sanitize_value_for_server(db, secrets, &server_id, out);
+                            tool_output = Some(scrubbed);
                             final_status = ApprovalStatus::Executed;
                         }
                         Err(err) => {
-                            tool_output = Some(json!({ "error": err.to_string() }));
+                            let err_val = mcp.sanitize_value_for_server(
+                                db,
+                                secrets,
+                                &server_id,
+                                json!({ "error": err.to_string() }),
+                            );
+                            tool_output = Some(err_val);
                             final_status = ApprovalStatus::Failed;
                         }
                     }
@@ -118,17 +171,17 @@ impl ApprovalGateEngine {
             }
 
             let approval = db
-                .create_audited_approval(
-                    &input.conversation_id,
-                    &input.agent_principal_id,
-                    input.action_type,
-                    &input.target_summary,
-                    input.payload,
-                    &format!("{}（命中委托规则：{}）", input.rationale, rule.name),
-                    final_status,
-                    Some(rule.id),
-                    tool_output.clone(),
-                )
+                .create_audited_approval(AuditedApprovalInput {
+                    conversation_id: &input.conversation_id,
+                    agent_principal_id: &input.agent_principal_id,
+                    action_type: input.action_type,
+                    target_summary: &input.target_summary,
+                    payload: input.payload,
+                    rationale: &format!("{}（{}）", input.rationale, reason_label),
+                    status: final_status,
+                    matched_rule_id,
+                    execution_result: tool_output.clone(),
+                })
                 .map_err(|e| e.to_string())?;
 
             return Ok(ProposalOutcome {
@@ -192,14 +245,21 @@ impl ApprovalGateEngine {
                 .await
             {
                 Ok(tool_result) => {
+                    let scrubbed =
+                        mcp.sanitize_value_for_server(db, secrets, &server_id, tool_result);
                     let updated = db
-                        .mark_approval_execution(&output.approval.id, true, tool_result.clone())
+                        .mark_approval_execution(&output.approval.id, true, scrubbed.clone())
                         .map_err(|e| e.to_string())?;
                     output.approval = updated;
-                    output.tool_output = Some(tool_result);
+                    output.tool_output = Some(scrubbed);
                 }
                 Err(err) => {
-                    let err_val = json!({ "error": err.to_string() });
+                    let err_val = mcp.sanitize_value_for_server(
+                        db,
+                        secrets,
+                        &server_id,
+                        json!({ "error": err.to_string() }),
+                    );
                     let updated = db
                         .mark_approval_execution(&output.approval.id, false, err_val.clone())
                         .map_err(|e| e.to_string())?;
@@ -242,12 +302,16 @@ fn extract_mcp_call_args(payload: &Value) -> Result<(String, String, Value), Str
         .get("serverId")
         .or_else(|| payload.get("server"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| "MCP payload missing serverId/server".to_string())?
         .to_string();
     let tool_name = payload
         .get("tool")
         .or_else(|| payload.get("toolName"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| "MCP payload missing tool name".to_string())?
         .to_string();
     let arguments = payload
@@ -268,8 +332,12 @@ mod tests {
     use crate::db::DEFAULT_RELAY_TOKEN_REF;
     use crate::secrets::InMemorySecretStore;
 
-    async fn spawn_relay(token: &str) -> String {
-        let state = zenvio_server::AppState::in_memory_with_token(token).expect("state");
+    async fn spawn_multi_user_relay(lin_token: &str, chen_token: &str) -> String {
+        let state = zenvio_server::AppState::in_memory_with_tokens(vec![
+            (lin_token.to_string(), "human_lin".to_string()),
+            (chen_token.to_string(), "human_chen".to_string()),
+        ])
+        .expect("state");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -283,25 +351,31 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_agent_message_gated_edited_approved_and_delivered_to_relay() {
-        let token = "m4-approval-e2e-token";
-        let server_url = spawn_relay(token).await;
+        let lin_token = "m4-approval-e2e-token-lin";
+        let chen_token = "m4-approval-e2e-token-chen";
+        let server_url = spawn_multi_user_relay(lin_token, chen_token).await;
 
         let db_lin = Arc::new(Database::open_in_memory().expect("db lin"));
         let db_chen = Arc::new(Database::open_in_memory().expect("db chen"));
         db_lin.seed_if_empty().expect("seed lin");
         db_chen.seed_if_empty().expect("seed chen");
 
-        let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(DEFAULT_RELAY_TOKEN_REF, token)
-            .expect("set token");
+        let secrets_lin = Arc::new(InMemorySecretStore::new());
+        secrets_lin
+            .set_secret(DEFAULT_RELAY_TOKEN_REF, lin_token)
+            .expect("set lin token");
+        let secrets_chen = Arc::new(InMemorySecretStore::new());
+        secrets_chen
+            .set_secret(DEFAULT_RELAY_TOKEN_REF, chen_token)
+            .expect("set chen token");
+
         db_lin
             .save_relay_config(
                 SaveRelayConfigInput {
                     server_url: server_url.clone(),
                     auto_connect: false,
                 },
-                secrets.as_ref(),
+                secrets_lin.as_ref(),
             )
             .expect("save relay lin");
         db_chen
@@ -310,19 +384,19 @@ mod tests {
                     server_url,
                     auto_connect: false,
                 },
-                secrets.as_ref(),
+                secrets_chen.as_ref(),
             )
             .expect("save relay chen");
 
         let sync_lin = Arc::new(SyncEngine::new(
             Arc::clone(&db_lin),
-            secrets.clone(),
+            secrets_lin.clone(),
             "human_lin",
             Arc::new(|_| {}),
         ));
         let sync_chen = Arc::new(SyncEngine::new(
             Arc::clone(&db_chen),
-            secrets.clone(),
+            secrets_chen.clone(),
             "human_chen",
             Arc::new(|_| {}),
         ));
@@ -339,7 +413,7 @@ mod tests {
         // 1. Agent proposes outbound message -> blocked by Approval Gate by default
         let proposed = ApprovalGateEngine::propose_action(
             &db_lin,
-            secrets.as_ref(),
+            secrets_lin.as_ref(),
             &mcp,
             &sync_lin,
             ProposeActionInput {
@@ -363,7 +437,7 @@ mod tests {
         // 2. Owner edits & approves -> persisted to SQLite + Outbox + flushed to relay server!
         let (decided, _) = ApprovalGateEngine::decide_and_execute(
             &db_lin,
-            secrets.as_ref(),
+            secrets_lin.as_ref(),
             &mcp,
             &sync_lin,
             ApprovalDecisionInput {
@@ -393,16 +467,21 @@ mod tests {
 
         sync_chen.sync_once().await.expect("chen catch up");
         let chen_msgs = db_chen.list_messages("conv_group_rnd").expect("chen msgs");
-        assert!(chen_msgs.iter().any(|m| {
-            m.content.get("text").and_then(Value::as_str)
-                == Some("已确认：M4 验收于今天 17:00 开始。")
-        }));
+        let delivered = chen_msgs
+            .iter()
+            .find(|m| {
+                m.content.get("text").and_then(Value::as_str)
+                    == Some("已确认：M4 验收于今天 17:00 开始。")
+            })
+            .expect("delivered agent message on Chen");
+        // P1-7: on_behalf_of_human_id preserved across outbox -> relay -> sync
+        assert_eq!(delivered.on_behalf_of_human_id.as_deref(), Some("human_lin"));
 
         sync_lin.disconnect();
     }
 
     #[tokio::test]
-    async fn remember_rule_auto_approves_future_actions_and_revoking_restores_gate() {
+    async fn remember_rule_uses_immutable_conv_id_and_revoking_restores_gate() {
         let db = Arc::new(Database::open_in_memory().expect("db"));
         db.seed_if_empty().expect("seed");
         let secrets = Arc::new(InMemorySecretStore::new());
@@ -436,7 +515,7 @@ mod tests {
         .expect("first propose");
         assert_eq!(first.approval.status, ApprovalStatus::Pending);
 
-        // 2. Approve + Remember Rule
+        // 2. Approve + Remember Rule -> scoped by immutable targetConversationId
         let (decided, _) = ApprovalGateEngine::decide_and_execute(
             &db,
             secrets.as_ref(),
@@ -453,8 +532,12 @@ mod tests {
         .await
         .expect("approve + rule");
         let rule = decided.created_rule.expect("created rule");
+        assert_eq!(
+            rule.scope.get("targetConversationId").and_then(Value::as_str),
+            Some("conv_dm_chen")
+        );
 
-        // 3. Second matching proposal auto-approves & executes without blocking!
+        // 3. Second matching proposal with DIFFERENT display summary still matches immutable ID!
         let second = ApprovalGateEngine::propose_action(
             &db,
             secrets.as_ref(),
@@ -464,7 +547,7 @@ mod tests {
                 conversation_id: "conv_dm_chen".to_string(),
                 agent_principal_id: "agent_lin".to_string(),
                 action_type: ApprovalActionType::SendMessage,
-                target_summary: "陈序 (@chenxu)".to_string(),
+                target_summary: "陈序（已改名）".to_string(),
                 payload: json!({
                     "targetConversationId": "conv_dm_chen",
                     "text": "第二次命中规则自动发送"
@@ -479,7 +562,30 @@ mod tests {
         assert_eq!(second.approval.matched_rule_id.as_deref(), Some(rule.id.as_str()));
         assert!(second.emitted_message.is_some());
 
-        // 4. Revoke (delete) rule -> third proposal is blocked by Approval Gate again!
+        // 4. Different conversation sharing old display title must NOT match!
+        let different_conv = ApprovalGateEngine::propose_action(
+            &db,
+            secrets.as_ref(),
+            &mcp,
+            &sync,
+            ProposeActionInput {
+                conversation_id: "conv_group_rnd".to_string(),
+                agent_principal_id: "agent_lin".to_string(),
+                action_type: ApprovalActionType::SendMessage,
+                target_summary: "陈序 (@chenxu)".to_string(),
+                payload: json!({
+                    "targetConversationId": "conv_group_rnd",
+                    "text": "不同会话不应误放行"
+                }),
+                rationale: "不同会话测试".to_string(),
+            },
+        )
+        .await
+        .expect("different conv");
+        assert!(!different_conv.auto_approved);
+        assert_eq!(different_conv.approval.status, ApprovalStatus::Pending);
+
+        // 5. Revoke (delete) rule -> next proposal to conv_dm_chen is blocked again!
         db.delete_delegation_rule(&rule.id).expect("revoke rule");
         let third = ApprovalGateEngine::propose_action(
             &db,
@@ -503,5 +609,61 @@ mod tests {
         assert!(!third.auto_approved);
         assert_eq!(third.approval.status, ApprovalStatus::Pending);
         assert!(third.emitted_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_a2a_delegate_approval_emits_outbound_message() {
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        db.seed_if_empty().expect("seed");
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let sync = Arc::new(SyncEngine::new(
+            Arc::clone(&db),
+            secrets.clone(),
+            "human_lin",
+            Arc::new(|_| {}),
+        ));
+        let mcp = McpManager::new();
+
+        let proposed = ApprovalGateEngine::propose_action(
+            &db,
+            secrets.as_ref(),
+            &mcp,
+            &sync,
+            ProposeActionInput {
+                conversation_id: "conv_group_rnd".to_string(),
+                agent_principal_id: "agent_lin".to_string(),
+                action_type: ApprovalActionType::A2aDelegate,
+                target_summary: "产品研发协同群".to_string(),
+                payload: json!({
+                    "targetConversationId": "conv_group_rnd",
+                    "text": "A2A 手动审批后应实际外发的消息"
+                }),
+                rationale: "验证 A2aDelegate 手动审批外发".to_string(),
+            },
+        )
+        .await
+        .expect("propose a2a");
+        assert_eq!(proposed.approval.status, ApprovalStatus::Pending);
+
+        let (decided, _) = ApprovalGateEngine::decide_and_execute(
+            &db,
+            secrets.as_ref(),
+            &mcp,
+            &sync,
+            ApprovalDecisionInput {
+                approval_id: proposed.approval.id,
+                decision: ApprovalDecisionKind::Approve,
+                edited_payload: None,
+                remember_rule: false,
+                rule_name: None,
+            },
+        )
+        .await
+        .expect("approve a2a delegate");
+        assert_eq!(decided.approval.status, ApprovalStatus::Approved);
+        assert!(
+            decided.emitted_message.is_some(),
+            "manual A2aDelegate approval must emit outbound message"
+        );
     }
 }

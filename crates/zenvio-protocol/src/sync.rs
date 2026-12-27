@@ -173,6 +173,12 @@ pub enum WsClientFrame {
         client_msg_id: String,
         conversation_id: String,
         sender_principal_id: String,
+        #[serde(default)]
+        on_behalf_of_human_id: Option<String>,
+        #[serde(default)]
+        reply_to_message_id: Option<String>,
+        #[serde(default = "default_message_type")]
+        msg_type: MessageType,
         content: Value,
     },
     #[serde(rename = "ack.seq", rename_all = "camelCase")]

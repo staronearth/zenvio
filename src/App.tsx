@@ -122,6 +122,7 @@ export function App() {
   const [activeStream, setActiveStream] = useState<ActiveStreamState | null>(null);
   const [settingsTab, setSettingsTab] = useState<"model" | "relay" | "mcp" | null>(null);
   const [newConvOpen, setNewConvOpen] = useState(false);
+  const [submittingApprovalIds, setSubmittingApprovalIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
 
   const handleAgentStreamEvent = useCallback((event: AgentStreamEvent) => {
@@ -198,7 +199,7 @@ export function App() {
         setSnapshot(data);
         setActiveConversationId((prev) => prev || data.conversations[0]?.id || "");
 
-        unlisten = await subscribeWorkbenchEvents({
+        const sub = await subscribeWorkbenchEvents({
           onMessageReceived: (message) => {
             setSnapshot((prev) => {
               if (!prev) return prev;
@@ -238,6 +239,12 @@ export function App() {
             });
           },
         });
+        // P1-9: under React 19 StrictMode / fast unmount, immediately clean up resolved listeners
+        if (!active) {
+          sub();
+          return;
+        }
+        unlisten = sub;
       } catch (err) {
         if (!active) return;
         setError(err instanceof Error ? err.message : String(err));
@@ -281,11 +288,11 @@ export function App() {
           conversationId: activeConversation.id,
           text,
         });
+        // P1-3: agent_dm messages are private local-only and do not enter relay outbox
         setSnapshot((prev) => {
           if (!prev) return prev;
           return {
             ...prev,
-            outboxPendingCount: prev.outboxPendingCount + 1,
             messagesByConversation: upsertMessage(prev.messagesByConversation, started.userMessage),
           };
         });
@@ -303,7 +310,9 @@ export function App() {
         if (!prev) return prev;
         return {
           ...prev,
-          outboxPendingCount: prev.outboxPendingCount + 1,
+          outboxPendingCount: output.outboxItem
+            ? prev.outboxPendingCount + 1
+            : prev.outboxPendingCount,
           messagesByConversation: upsertMessage(prev.messagesByConversation, output.message),
         };
       });
@@ -412,39 +421,53 @@ export function App() {
   }, [applySyncStatus]);
 
   const handleDecideApproval = useCallback(async (input: ApprovalDecisionInput) => {
-    const output = await decideApproval(input);
-    setSnapshot((prev) => {
-      if (!prev) return prev;
-      const nextMessages = output.emittedMessage
-        ? upsertMessage(prev.messagesByConversation, output.emittedMessage)
-        : prev.messagesByConversation;
-      const nextRules = output.createdRule
-        ? [output.createdRule, ...prev.delegationRules]
-        : prev.delegationRules;
-      const nextTasks = prev.activeTasks.map((task) =>
-        task.approvalRequestId === output.approval.id
-          ? {
-              ...task,
-              status:
-                input.decision === "reject"
-                  ? ("rejected" as const)
-                  : output.approval.status === "failed"
-                    ? ("failed" as const)
-                    : ("completed" as const),
-            }
-          : task,
-      );
-      return {
-        ...prev,
-        approvals: upsertApproval(prev.approvals, output.approval),
-        delegationRules: nextRules,
-        activeTasks: nextTasks,
-        messagesByConversation: nextMessages,
-        outboxPendingCount: output.emittedMessage
-          ? prev.outboxPendingCount + 1
-          : prev.outboxPendingCount,
-      };
+    setSubmittingApprovalIds((prev) => {
+      const next = new Set(prev);
+      next.add(input.approvalId);
+      return next;
     });
+    try {
+      const output = await decideApproval(input);
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const nextMessages = output.emittedMessage
+          ? upsertMessage(prev.messagesByConversation, output.emittedMessage)
+          : prev.messagesByConversation;
+        const nextRules = output.createdRule
+          ? [output.createdRule, ...prev.delegationRules]
+          : prev.delegationRules;
+        const nextTasks = prev.activeTasks.map((task) =>
+          task.approvalRequestId === output.approval.id
+            ? {
+                ...task,
+                status:
+                  input.decision === "reject"
+                    ? ("rejected" as const)
+                    : output.approval.status === "failed"
+                      ? ("failed" as const)
+                      : ("completed" as const),
+              }
+            : task,
+        );
+        return {
+          ...prev,
+          approvals: upsertApproval(prev.approvals, output.approval),
+          delegationRules: nextRules,
+          activeTasks: nextTasks,
+          messagesByConversation: nextMessages,
+          outboxPendingCount:
+            output.emittedMessage && output.emittedMessage.deliveryState === "local_pending"
+              ? prev.outboxPendingCount + 1
+              : prev.outboxPendingCount,
+        };
+      });
+    } finally {
+      setSubmittingApprovalIds((prev) => {
+        const next = new Set(prev);
+        next.delete(input.approvalId);
+        return next;
+      });
+    }
   }, []);
 
   const handleToggleRule = useCallback(async (ruleId: string, enabled: boolean) => {
@@ -512,12 +535,12 @@ export function App() {
   }, []);
 
   const handleInvokeMcpTool = useCallback(
-    async (serverId: string, toolName: string) => {
+    async (serverId: string, toolName: string, args: Record<string, unknown> = {}) => {
       if (!activeConversationId) return;
       const outcome = await callMcpTool({
         serverId,
         toolName,
-        arguments: {},
+        arguments: args,
         conversationId: activeConversationId,
       });
       setSnapshot((prev) => {
@@ -573,6 +596,7 @@ export function App() {
           messages={snapshot.messagesByConversation[activeConversationId] ?? []}
           principalsById={principalsById}
           approvalsById={approvalsById}
+          submittingApprovalIds={submittingApprovalIds}
           currentHuman={snapshot.currentHuman}
           personalAgent={snapshot.personalAgent}
           hasApiKey={Boolean(snapshot.agentConfig?.hasApiKey)}
@@ -590,6 +614,7 @@ export function App() {
         <RightPanel
           personalAgent={snapshot.personalAgent}
           approvals={snapshot.approvals}
+          submittingApprovalIds={submittingApprovalIds}
           delegationRules={snapshot.delegationRules}
           agentConfig={snapshot.agentConfig}
           mcpServers={snapshot.mcpServers}
@@ -606,7 +631,7 @@ export function App() {
 
       {settingsTab && (
         <ModelSettingsDialog
-          key={`${settingsTab}-${snapshot.agentConfig?.updatedAt ?? "m"}-${snapshot.relayConfig.updatedAt}-${snapshot.mcpServers.length}`}
+          key={settingsTab}
           open
           initialTab={settingsTab}
           config={snapshot.agentConfig}

@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 interface ApprovalCardProps {
   approval: ApprovalRequest;
   compact?: boolean;
+  isSubmitting?: boolean;
   onDecide: (input: ApprovalDecisionInput) => Promise<void>;
 }
 
@@ -35,44 +36,79 @@ const statusLabels: Record<
 
 function formatPayloadPreview(approval: ApprovalRequest): string {
   const source = approval.editedPayload ?? approval.payload;
-  if (approval.actionType === "send_message" && typeof source.text === "string") {
+  if (
+    (approval.actionType === "send_message" || approval.actionType === "a2a_delegate") &&
+    typeof source.text === "string"
+  ) {
     return source.text;
   }
   return JSON.stringify(source, null, 2);
 }
 
-export function ApprovalCard({ approval, compact = false, onDecide }: ApprovalCardProps) {
+export function ApprovalCard({
+  approval,
+  compact = false,
+  isSubmitting = false,
+  onDecide,
+}: ApprovalCardProps) {
   const [editing, setEditing] = useState(false);
   const [draftText, setDraftText] = useState(() => formatPayloadPreview(approval));
   const [rememberRule, setRememberRule] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [localSubmitting, setLocalSubmitting] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
 
   const isPending = approval.status === "pending";
+  const submitting = isSubmitting || localSubmitting;
   const statusInfo = statusLabels[approval.status];
 
   const handleDecision = async (decision: ApprovalDecisionInput["decision"]) => {
-    setSubmitting(true);
-    try {
-      let editedPayload: Record<string, unknown> | null = null;
-      if (decision === "edit_and_send") {
-        if (approval.actionType === "send_message") {
-          editedPayload = {
-            ...approval.payload,
-            text: draftText.trim(),
-          };
-        } else {
-          try {
-            const parsed = JSON.parse(draftText) as unknown;
-            editedPayload =
-              parsed && typeof parsed === "object" && !Array.isArray(parsed)
-                ? (parsed as Record<string, unknown>)
-                : { raw: draftText };
-          } catch {
-            editedPayload = { ...approval.payload, rawEdited: draftText };
-          }
-        }
-      }
+    if (submitting) return;
+    setInlineError(null);
 
+    let editedPayload: Record<string, unknown> | null = null;
+    if (decision === "edit_and_send") {
+      if (approval.actionType === "send_message" || approval.actionType === "a2a_delegate") {
+        const trimmed = draftText.trim();
+        if (!trimmed) {
+          setInlineError("编辑后的消息内容不能为空。");
+          return;
+        }
+        editedPayload = {
+          ...approval.payload,
+          text: trimmed,
+        };
+      } else {
+        // P1-5: Validate JSON strictly before invoking backend — never silently fall back to original args
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(draftText);
+        } catch (err) {
+          setInlineError(
+            `JSON 格式无效，请修正后再提交：${err instanceof Error ? err.message : String(err)}`,
+          );
+          return;
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setInlineError("MCP 调用参数必须是有效的 JSON 对象。");
+          return;
+        }
+        const obj = parsed as Record<string, unknown>;
+        const hasServer =
+          (typeof obj.serverId === "string" && obj.serverId.trim().length > 0) ||
+          (typeof obj.server === "string" && obj.server.trim().length > 0);
+        const hasTool =
+          (typeof obj.tool === "string" && obj.tool.trim().length > 0) ||
+          (typeof obj.toolName === "string" && obj.toolName.trim().length > 0);
+        if (!hasServer || !hasTool) {
+          setInlineError("MCP 参数必须包含有效的 serverId/server 与 tool 字段。");
+          return;
+        }
+        editedPayload = obj;
+      }
+    }
+
+    setLocalSubmitting(true);
+    try {
       await onDecide({
         approvalId: approval.id,
         decision,
@@ -81,8 +117,10 @@ export function ApprovalCard({ approval, compact = false, onDecide }: ApprovalCa
         ruleName: rememberRule ? `自动放行：${approval.targetSummary}` : null,
       });
       setEditing(false);
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSubmitting(false);
+      setLocalSubmitting(false);
     }
   };
 
@@ -118,12 +156,17 @@ export function ApprovalCard({ approval, compact = false, onDecide }: ApprovalCa
 
         <div>
           <div className="mb-1 text-[11px] text-muted-foreground">
-            {approval.actionType === "send_message" ? "草稿内容" : "调用参数"}
+            {approval.actionType === "send_message" || approval.actionType === "a2a_delegate"
+              ? "草稿内容"
+              : "调用参数"}
           </div>
           {editing ? (
             <Textarea
               value={draftText}
-              onChange={(e) => setDraftText(e.target.value)}
+              onChange={(e) => {
+                setDraftText(e.target.value);
+                if (inlineError) setInlineError(null);
+              }}
               className="font-mono text-[11px] leading-relaxed bg-card"
               rows={4}
             />
@@ -152,6 +195,12 @@ export function ApprovalCard({ approval, compact = false, onDecide }: ApprovalCa
             </pre>
           </div>
         )}
+
+        {inlineError && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+            {inlineError}
+          </div>
+        )}
       </div>
 
       {isPending && (
@@ -160,6 +209,7 @@ export function ApprovalCard({ approval, compact = false, onDecide }: ApprovalCa
             <input
               type="checkbox"
               checked={rememberRule}
+              disabled={submitting}
               onChange={(e) => setRememberRule(e.target.checked)}
               className="size-3.5 rounded border-input accent-slate-800"
             />
@@ -185,6 +235,7 @@ export function ApprovalCard({ approval, compact = false, onDecide }: ApprovalCa
                   disabled={submitting}
                   onClick={() => {
                     setDraftText(formatPayloadPreview(approval));
+                    setInlineError(null);
                     setEditing(false);
                   }}
                 >
@@ -209,6 +260,7 @@ export function ApprovalCard({ approval, compact = false, onDecide }: ApprovalCa
                   disabled={submitting}
                   onClick={() => {
                     setDraftText(formatPayloadPreview(approval));
+                    setInlineError(null);
                     setEditing(true);
                   }}
                 >

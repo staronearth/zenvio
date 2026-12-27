@@ -36,6 +36,10 @@ pub fn run() {
             database
                 .seed_if_empty()
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
+            let _ = database.recover_stale_in_flight_outbox();
+            let active_human_id = database
+                .get_active_human_id()
+                .unwrap_or_else(|_| "human_lin".to_string());
 
             let db = Arc::new(database);
             let secrets: Arc<dyn crate::secrets::SecretStore> =
@@ -44,7 +48,7 @@ pub fn run() {
             let sync = Arc::new(SyncEngine::new(
                 Arc::clone(&db),
                 Arc::clone(&secrets),
-                "human_lin",
+                active_human_id,
                 Arc::new(move |notification| match notification {
                     SyncNotification::Status(status) => {
                         let _ = app_handle.emit("zenvio://sync/status", &status);

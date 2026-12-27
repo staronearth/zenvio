@@ -2,8 +2,8 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::{
-    consume_sse_data_lines, sanitize_error_text, BoxFuture, DeltaCallback, LlmError, LlmProvider,
-    LlmRequest, LlmRole,
+    build_llm_http_client, consume_sse_data_lines, sanitize_error_text, send_with_cancel,
+    BoxFuture, DeltaCallback, LlmError, LlmProvider, LlmRequest, LlmRole,
 };
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -22,7 +22,7 @@ impl Default for OpenAiCompatibleProvider {
 impl OpenAiCompatibleProvider {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_llm_http_client(),
         }
     }
 
@@ -44,7 +44,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
     fn stream_chat<'a>(
         &'a self,
         request: LlmRequest,
-        cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
         mut on_delta: DeltaCallback<'a>,
     ) -> BoxFuture<'a, Result<String, LlmError>> {
         Box::pin(async move {
@@ -73,16 +73,12 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 "stream": true,
             });
 
-            let response = self
+            let builder = self
                 .client
                 .post(&url)
                 .bearer_auth(&request.api_key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|err| {
-                    LlmError::Network(sanitize_error_text(&err.to_string(), &request.api_key))
-                })?;
+                .json(&body);
+            let response = send_with_cancel(builder, &mut cancel_rx, &request.api_key).await?;
 
             let status = response.status();
             if !status.is_success() {

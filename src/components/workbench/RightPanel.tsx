@@ -35,6 +35,7 @@ import { ApprovalCard } from "./ApprovalCard";
 interface RightPanelProps {
   personalAgent: Principal;
   approvals: ApprovalRequest[];
+  submittingApprovalIds: Set<string>;
   delegationRules: DelegationRule[];
   agentConfig: AgentConfigSummary | null;
   mcpServers: McpServerSummary[];
@@ -44,7 +45,11 @@ interface RightPanelProps {
   onToggleRule: (ruleId: string, enabled: boolean) => Promise<void>;
   onDeleteRule: (ruleId: string) => Promise<void>;
   onRefreshMcpTools: (serverId: string) => Promise<void>;
-  onInvokeMcpTool: (serverId: string, toolName: string) => Promise<void>;
+  onInvokeMcpTool: (
+    serverId: string,
+    toolName: string,
+    args?: Record<string, unknown>,
+  ) => Promise<void>;
   onOpenSettings: (tab?: "model" | "relay" | "mcp") => void;
 }
 
@@ -61,6 +66,7 @@ const taskStatusLabels: Record<A2aTask["status"], string> = {
 export function RightPanel({
   personalAgent,
   approvals,
+  submittingApprovalIds,
   delegationRules,
   agentConfig,
   mcpServers,
@@ -75,20 +81,57 @@ export function RightPanel({
 }: RightPanelProps) {
   const [tab, setTab] = useState<"approvals" | "context" | "tools">("approvals");
   const [busyServerId, setBusyServerId] = useState<string | null>(null);
-  const [toolError, setToolError] = useState<string | null>(null);
+  const [panelError, setPanelError] = useState<string | null>(null);
+  const [toolArgsDrafts, setToolArgsDrafts] = useState<Record<string, string>>({});
 
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
   const resolvedApprovals = approvals.filter((a) => a.status !== "pending");
 
   const handleRefresh = async (serverId: string) => {
     setBusyServerId(serverId);
-    setToolError(null);
+    setPanelError(null);
     try {
       await onRefreshMcpTools(serverId);
     } catch (err) {
-      setToolError(err instanceof Error ? err.message : String(err));
+      setPanelError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyServerId(null);
+    }
+  };
+
+  const handleRuleAction = async (fn: () => Promise<void>) => {
+    setPanelError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInvokeTool = async (serverId: string, toolName: string) => {
+    setPanelError(null);
+    const key = `${serverId}:${toolName}`;
+    const rawArgs = (toolArgsDrafts[key] ?? "").trim();
+    let parsedArgs: Record<string, unknown> = {};
+    if (rawArgs) {
+      try {
+        const parsed: unknown = JSON.parse(rawArgs);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setPanelError(`工具 ${toolName} 的参数必须是 JSON 对象。`);
+          return;
+        }
+        parsedArgs = parsed as Record<string, unknown>;
+      } catch (err) {
+        setPanelError(
+          `工具 ${toolName} 参数 JSON 无效：${err instanceof Error ? err.message : String(err)}`,
+        );
+        return;
+      }
+    }
+    try {
+      await onInvokeMcpTool(serverId, toolName, parsedArgs);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -180,6 +223,7 @@ export function RightPanel({
                     key={approval.id}
                     approval={approval}
                     compact
+                    isSubmitting={submittingApprovalIds.has(approval.id)}
                     onDecide={onDecideApproval}
                   />
                 ))
@@ -194,9 +238,16 @@ export function RightPanel({
                     key={approval.id}
                     approval={approval}
                     compact
+                    isSubmitting={submittingApprovalIds.has(approval.id)}
                     onDecide={onDecideApproval}
                   />
                 ))}
+              </div>
+            )}
+
+            {panelError && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800">
+                {panelError}
               </div>
             )}
 
@@ -245,7 +296,9 @@ export function RightPanel({
                           size="sm"
                           variant="ghost"
                           className="h-6 px-2 text-[10.5px]"
-                          onClick={() => void onToggleRule(rule.id, !rule.enabled)}
+                          onClick={() =>
+                            void handleRuleAction(() => onToggleRule(rule.id, !rule.enabled))
+                          }
                         >
                           <Power className="size-3" />
                           {rule.enabled ? "停用" : "启用"}
@@ -255,7 +308,7 @@ export function RightPanel({
                           size="sm"
                           variant="ghost"
                           className="h-6 px-2 text-[10.5px] text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                          onClick={() => void onDeleteRule(rule.id)}
+                          onClick={() => void handleRuleAction(() => onDeleteRule(rule.id))}
                         >
                           <Trash2 className="size-3" />
                           撤销
@@ -420,9 +473,9 @@ export function RightPanel({
               </Button>
             </div>
 
-            {toolError && (
+            {panelError && (
               <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800">
-                {toolError}
+                {panelError}
               </div>
             )}
 
@@ -473,34 +526,51 @@ export function RightPanel({
                   </div>
 
                   {server.tools.length > 0 && (
-                    <div className="space-y-1.5 border-t border-border/70 pt-2">
-                      {server.tools.map((tool) => (
-                        <div
-                          key={tool.name}
-                          className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-2 py-1.5"
-                        >
-                          <div className="min-w-0">
-                            <div className="truncate font-mono text-[10.5px] font-medium text-foreground">
-                              {tool.name}
-                            </div>
-                            {tool.description && (
-                              <div className="truncate text-[10px] text-muted-foreground">
-                                {tool.description}
-                              </div>
-                            )}
-                          </div>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="h-6 shrink-0 px-2 text-[10px]"
-                            onClick={() => void onInvokeMcpTool(server.id, tool.name)}
+                    <div className="space-y-2 border-t border-border/70 pt-2">
+                      {server.tools.map((tool) => {
+                        const toolKey = `${server.id}:${tool.name}`;
+                        return (
+                          <div
+                            key={tool.name}
+                            className="space-y-1.5 rounded-md bg-muted/50 px-2 py-1.5"
                           >
-                            <Play className="size-2.5" />
-                            调用
-                          </Button>
-                        </div>
-                      ))}
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="truncate font-mono text-[10.5px] font-medium text-foreground">
+                                  {tool.name}
+                                </div>
+                                {tool.description && (
+                                  <div className="truncate text-[10px] text-muted-foreground">
+                                    {tool.description}
+                                  </div>
+                                )}
+                              </div>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-6 shrink-0 px-2 text-[10px]"
+                                onClick={() => void handleInvokeTool(server.id, tool.name)}
+                              >
+                                <Play className="size-2.5" />
+                                调用
+                              </Button>
+                            </div>
+                            <input
+                              type="text"
+                              value={toolArgsDrafts[toolKey] ?? ""}
+                              onChange={(e) =>
+                                setToolArgsDrafts((prev) => ({
+                                  ...prev,
+                                  [toolKey]: e.target.value,
+                                }))
+                              }
+                              placeholder='可选 JSON 参数（如 {"scope":"today"}）'
+                              className="h-6 w-full rounded border border-input bg-card px-2 font-mono text-[10px] text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:ring-1 focus:ring-ring"
+                            />
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </CardContent>

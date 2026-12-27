@@ -120,6 +120,8 @@ pub struct McpToolInfo {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: Value,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,6 +157,8 @@ pub struct SaveMcpServerInput {
     pub args: Vec<String>,
     pub default_tool_policy: McpToolPolicy,
     pub enabled: bool,
+    #[serde(default)]
+    pub trusted_stdio: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +225,7 @@ pub struct WorkbenchSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageInput {
     pub conversation_id: String,
+    #[serde(default)]
     pub sender_principal_id: String,
     pub text: String,
     pub reply_to_message_id: Option<String>,
@@ -230,7 +235,7 @@ pub struct SendMessageInput {
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageOutput {
     pub message: MessageEnvelope,
-    pub outbox_item: OutboxItem,
+    pub outbox_item: Option<OutboxItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

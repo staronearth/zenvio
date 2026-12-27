@@ -37,6 +37,7 @@ import type {
   SetRelayTokenInput,
   SyncStatusSnapshot,
 } from "@/lib/protocol";
+import { parseCommandArgs } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
 interface ModelSettingsDialogProps {
@@ -138,6 +139,7 @@ export function ModelSettingsDialog({
   const [mcpCommandOrUrl, setMcpCommandOrUrl] = useState("");
   const [mcpArgsText, setMcpArgsText] = useState("");
   const [mcpPolicy, setMcpPolicy] = useState<McpToolPolicy>("require_approval");
+  const [mcpTrustedStdio, setMcpTrustedStdio] = useState(false);
   const [mcpTokenDrafts, setMcpTokenDrafts] = useState<Record<string, string>>({});
   const [mcpBusy, setMcpBusy] = useState(false);
 
@@ -296,7 +298,7 @@ export function ModelSettingsDialog({
     setMcpBusy(true);
     setFeedback(null);
     try {
-      const args = mcpArgsText.trim().split(/\s+/).filter(Boolean);
+      const args = parseCommandArgs(mcpArgsText);
       await onSaveMcpServer({
         name: mcpName.trim(),
         transport: mcpTransport,
@@ -304,10 +306,12 @@ export function ModelSettingsDialog({
         args: mcpTransport === "stdio" ? args : [],
         defaultToolPolicy: mcpPolicy,
         enabled: true,
+        trustedStdio: mcpTransport === "stdio" ? mcpTrustedStdio : false,
       });
       setMcpName("");
       setMcpCommandOrUrl("");
       setMcpArgsText("");
+      setMcpTrustedStdio(false);
       setFeedback({ kind: "ok", text: "已保存 MCP 服务配置。" });
     } catch (err) {
       setFeedback({
@@ -776,11 +780,22 @@ export function ModelSettingsDialog({
                 />
 
                 {mcpTransport === "stdio" && (
-                  <Input
-                    value={mcpArgsText}
-                    onChange={(e) => setMcpArgsText(e.target.value)}
-                    placeholder="命令参数（空格分隔，如 -y @modelcontextprotocol/server-filesystem .）"
-                  />
+                  <>
+                    <Input
+                      value={mcpArgsText}
+                      onChange={(e) => setMcpArgsText(e.target.value)}
+                      placeholder='命令参数（支持引号包裹含空格路径，如 "/path/with spaces/mcp.py" --flag）'
+                    />
+                    <label className="flex items-center gap-2 text-[11px] text-muted-foreground cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={mcpTrustedStdio}
+                        onChange={(e) => setMcpTrustedStdio(e.target.checked)}
+                        className="size-3.5 rounded border-input accent-slate-800"
+                      />
+                      <span>我确认信任该本地 stdio 命令并在受限环境变量下启动</span>
+                    </label>
+                  </>
                 )}
 
                 <div className="flex items-center justify-between gap-2">
@@ -798,7 +813,12 @@ export function ModelSettingsDialog({
                   <Button
                     type="button"
                     size="sm"
-                    disabled={mcpBusy || !mcpName.trim() || !mcpCommandOrUrl.trim()}
+                    disabled={
+                      mcpBusy ||
+                      !mcpName.trim() ||
+                      !mcpCommandOrUrl.trim() ||
+                      (mcpTransport === "stdio" && !mcpTrustedStdio)
+                    }
                     onClick={() => void handleAddMcp()}
                   >
                     <Plus />

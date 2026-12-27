@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import type { AgentStreamEvent } from "./protocol";
-import { InMemoryWorkbenchBackend } from "./tauri";
+import { InMemoryWorkbenchBackend, parseCommandArgs } from "./tauri";
 
 describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
   it("bootstraps dual-entity workspace, conversations, approvals, and keyring ref", () => {
@@ -17,23 +17,45 @@ describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
     expect(snapshot.agentConfig?.hasApiKey).toBe(false);
   });
 
-  it("enqueues local message into outbox atomically", () => {
+  it("enqueues group messages into outbox while keeping private agent_dm local-only and blocking agent bypass", () => {
     const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
-    const out = backend.sendMessage({
-      conversationId: "conv_agent_dm",
+
+    // Group message enters outbox
+    const groupOut = backend.sendMessage({
+      conversationId: "conv_group_rnd",
       senderPrincipalId: "human_lin",
       text: "请帮我汇总今天的架构评审结论",
       replyToMessageId: null,
     });
+    expect(groupOut.message.deliveryState).toBe("local_pending");
+    expect(groupOut.outboxItem).not.toBeNull();
+    expect(groupOut.outboxItem?.status).toBe("queued");
+    expect(groupOut.outboxItem?.clientMsgId).toBe(groupOut.message.clientMsgId);
 
-    expect(out.message.deliveryState).toBe("local_pending");
-    expect(out.outboxItem.status).toBe("queued");
-    expect(out.outboxItem.clientMsgId).toBe(out.message.clientMsgId);
+    // P1-3: Private agent_dm does NOT enter outbox
+    const privateOut = backend.sendMessage({
+      conversationId: "conv_agent_dm",
+      senderPrincipalId: "human_lin",
+      text: "这是私密的个人静使对话",
+      replyToMessageId: null,
+    });
+    expect(privateOut.message.deliveryState).toBe("delivered");
+    expect(privateOut.outboxItem).toBeNull();
+
+    // P0-2: Direct PersonalAgent sender bypass is rejected
+    expect(() =>
+      backend.sendMessage({
+        conversationId: "conv_group_rnd",
+        senderPrincipalId: "agent_lin",
+        text: "试图绕过审批门禁",
+        replyToMessageId: null,
+      }),
+    ).toThrow();
 
     const refreshed = backend.bootstrap();
     expect(refreshed.outboxPendingCount).toBe(1);
     expect(
-      refreshed.messagesByConversation.conv_agent_dm?.some((m) => m.id === out.message.id),
+      refreshed.messagesByConversation.conv_agent_dm?.some((m) => m.id === privateOut.message.id),
     ).toBe(true);
   });
 
@@ -298,5 +320,94 @@ describe("InMemoryWorkbenchBackend (Tauri IPC fallback)", () => {
 
     backend.deleteMcpServer({ serverId: server.id });
     expect(backend.bootstrap().mcpServers.some((s) => s.id === server.id)).toBe(false);
+  });
+
+  it("blocks duplicate approval decisions, rejects invalid edits, and enforces deny-first read-only MCP rules", () => {
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
+
+    // P1-5: empty edited text rejected without mutating approval
+    expect(() =>
+      backend.decideApproval({
+        approvalId: "appr_seed_send_recap",
+        decision: "edit_and_send",
+        editedPayload: { targetConversationId: "conv_group_rnd", text: "   " },
+        rememberRule: true,
+        ruleName: null,
+      }),
+    ).toThrow();
+    expect(backend.bootstrap().approvals.find((a) => a.id === "appr_seed_send_recap")?.status).toBe(
+      "pending",
+    );
+
+    // First approve succeeds
+    backend.decideApproval({
+      approvalId: "appr_seed_send_recap",
+      decision: "approve",
+      editedPayload: null,
+      rememberRule: false,
+      ruleName: null,
+    });
+
+    // P0-3: second decision on same approval throws conflict
+    expect(() =>
+      backend.decideApproval({
+        approvalId: "appr_seed_send_recap",
+        decision: "approve",
+        editedPayload: null,
+        rememberRule: true,
+        ruleName: null,
+      }),
+    ).toThrow();
+
+    // P1-4: read_only seeded rule must NOT auto-approve write tool on calendar-mcp
+    const writeCall = backend.callMcpTool({
+      serverId: "mcp_calendar",
+      toolName: "calendar.delete_event",
+      arguments: { eventId: "evt_1" },
+      conversationId: "conv_group_rnd",
+    });
+    expect(writeCall.autoApproved).toBe(false);
+    expect(writeCall.approval.status).toBe("pending");
+
+    // P0-4: reject shell interpreters and untrusted stdio servers
+    expect(() =>
+      backend.saveMcpServer({
+        name: "bad-shell",
+        transport: "stdio",
+        commandOrUrl: "/bin/sh",
+        args: ["-c", "id"],
+        defaultToolPolicy: "require_approval",
+        enabled: true,
+        trustedStdio: true,
+      }),
+    ).toThrow();
+    expect(() =>
+      backend.saveMcpServer({
+        name: "untrusted-stdio",
+        transport: "stdio",
+        commandOrUrl: "python3",
+        args: ["server.py"],
+        defaultToolPolicy: "require_approval",
+        enabled: true,
+        trustedStdio: false,
+      }),
+    ).toThrow();
+  });
+
+  it("parses shell-quoted MCP arguments and avoids double periods in A2A drafts", () => {
+    expect(
+      parseCommandArgs("\"/Users/test/Application Support/demo mcp.py\" --mode 'read only' plain"),
+    ).toEqual(["/Users/test/Application Support/demo mcp.py", "--mode", "read only", "plain"]);
+
+    const backend = new InMemoryWorkbenchBackend(undefined, { streamDelayMs: 0 });
+    const delegated = backend.delegateA2aTask({
+      targetConversationId: "conv_group_rnd",
+      targetAgentId: "agent_chen",
+      instruction: "周三 15:00 已确认。",
+    });
+    const rawText = delegated.approval?.payload.text;
+    const text = typeof rawText === "string" ? rawText : "";
+    expect(text).toContain("周三 15:00 已确认。");
+    expect(text).not.toContain("。。");
   });
 });

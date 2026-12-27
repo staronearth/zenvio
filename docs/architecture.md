@@ -81,56 +81,56 @@ flowchart TB
     Runtime <-->|stdio / HTTP| MCP
 ```
 
-### 2.2 仓库结构：当前已实现 vs 规划中的 Cargo Workspace
+### 2.2 仓库结构：已实现的 Cargo Workspace（M0–M4）
 
-为避免文档与实际仓库脱节，以下明确区分 **当前已初始化文件（M0）** 与 **M1 起引入的规划结构**：
-
-| 路径 / 模块                                        | 当前状态              | 职责说明                                                           |
-| -------------------------------------------------- | --------------------- | ------------------------------------------------------------------ |
-| `src/`、`public/`、`index.html`                    | **已初始化（M0）**    | Vite+ (`vp`) + React 19 + TypeScript 前端应用源码                  |
-| `vite.config.ts`、`package.json`、`tsconfig*.json` | **已初始化（M0）**    | Vite+ 统一构建/格式化/Lint/测试配置与 Tauri 1420 端口联调          |
-| `src-tauri/`                                       | **已初始化（M0）**    | Tauri v2 桌面端 Rust 壳工程（`zenvio` / `zenvio_lib`）             |
-| `agent.md`、`README.md`、`docs/`                   | **已初始化（M0）**    | Agent 协作规范、项目简介、架构与 MVP 计划文档                      |
-| 根目录 `Cargo.toml`（Cargo Workspace）             | **规划中（M1）**      | 统一管理 `src-tauri` 与 `crates/*` 的单仓多 crate 工作区           |
-| `crates/zenvio-protocol/`                          | **规划中（M1）**      | 共享协议 crate：消息信封、双实体类型、审批模型、A2A 抽象、同步游标 |
-| `crates/zenvio-server/`                            | **规划中（M1 / M3）** | 轻量 Rust 中继与增量同步后端服务（WebSocket + REST）               |
-| Tailwind CSS v4 + shadcn/ui 配置与基础组件         | **规划中（M1）**      | 三栏极简工作台 UI 基础样式与组件库                                 |
+| 路径 / 模块                                        | 当前状态            | 职责说明                                                                        |
+| -------------------------------------------------- | ------------------- | ------------------------------------------------------------------------------- |
+| `src/`、`public/`、`index.html`                    | **已实现（M0–M4）** | Vite+ (`vp`) + React 19 + TypeScript + Tailwind CSS v4 + shadcn/ui 三栏工作台   |
+| `vite.config.ts`、`package.json`、`tsconfig*.json` | **已实现（M0–M4）** | Vite+ 统一构建/格式化/Lint/测试配置与 Tauri 1420 端口联调                       |
+| 根目录 `Cargo.toml`（Cargo Workspace）             | **已实现（M1–M4）** | 统一管理 `src-tauri` 与 `crates/*` 的单仓多 crate 工作区                        |
+| `crates/zenvio-protocol/`                          | **已实现（M1–M4）** | 共享协议 crate：消息信封、双实体类型、审批模型、A2A 抽象、同步游标              |
+| `crates/zenvio-server/`                            | **已实现（M1–M4）** | 轻量 Rust 中继与增量同步后端服务（WebSocket + REST + 主体绑定鉴权）             |
+| `src-tauri/`                                       | **已实现（M0–M4）** | Tauri v2 桌面端 Rust 核心（SQLite、OS Keyring、LLM 流式、SyncEngine、MCP、A2A） |
+| `agent.md`、`README.md`、`docs/`                   | **已实现（M0–M4）** | Agent 协作规范、项目简介、架构与 MVP 计划文档                                   |
 
 ---
 
-## 3. 核心数据模型与本地 SQLite Schema 规划
+## 3. 核心数据模型与本地 SQLite Schema
 
-客户端本地使用单一 SQLite 数据库（开启 WAL 模式与外键约束），所有业务主键推荐使用有序 UUID（如 UUIDv7）以兼顾分布式生成与索引局部性。核心表设计如下：
+客户端本地使用单一 SQLite 数据库（开启 WAL 模式、`PRAGMA busy_timeout = 5000`、`PRAGMA synchronous = NORMAL` 与外键约束，迁移在显式事务中执行），所有业务主键推荐使用有序 UUID（UUIDv7）。核心表设计如下：
 
 ### 3.1 实体与会话表
 
-| 表名                   | 核心字段（概要）                                                                                                                                                                                                                                                                                                              | 说明                                                                        |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `principals`           | `id`, `kind` (`human` \| `personal_agent`), `owner_human_id`, `display_name`, `handle`, `avatar_url`, `workspace_id`, `status`, `created_at`, `updated_at`                                                                                                                                                                    | 双实体统一身份表；每个 `personal_agent` 通过 `owner_human_id` 关联主人      |
-| `conversations`        | `id`, `kind` (`agent_dm` \| `human_dm` \| `group`), `title`, `created_by`, `last_message_id`, `last_activity_at`, `created_at`                                                                                                                                                                                                | 支持与自己静使对话（`agent_dm`）、私聊（`human_dm`）与多主体群聊（`group`） |
-| `conversation_members` | `conversation_id`, `principal_id`, `role` (`owner` \| `admin` \| `member` \| `agent`), `joined_at`, `muted`                                                                                                                                                                                                                   | 会话成员表，允许同一群组同时包含人类成员与其个人 Agent                      |
-| `messages`             | `id`, `client_msg_id` (UNIQUE), `conversation_id`, `sender_principal_id`, `on_behalf_of_human_id`, `reply_to_message_id`, `msg_type` (`text` \| `markdown` \| `approval_card` \| `a2a_task` \| `system`), `content_json`, `server_seq`, `delivery_state` (`local_pending` \| `sent` \| `delivered` \| `failed`), `created_at` | 统一消息流；`client_msg_id` 保证幂等去重，`server_seq` 支撑增量同步         |
+| 表名                   | 核心字段（概要）                                                                                                                                                                                                                                                                                                                                                    | 说明                                                                                                          |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `principals`           | `id`, `kind` (`human` \| `personal_agent`), `owner_human_id`, `display_name`, `handle`, `avatar_url`, `workspace_id`, `status`, `created_at`, `updated_at`                                                                                                                                                                                                          | 双实体统一身份表；每个 `personal_agent` 通过 `owner_human_id` 关联主人                                        |
+| `conversations`        | `id`, `kind` (`agent_dm` \| `human_dm` \| `group`), `title`, `created_by`, `last_message_id`, `last_activity_at`, `created_at`                                                                                                                                                                                                                                      | 支持与自己静使对话（`agent_dm`，仅本地不外发中继）、私聊（`human_dm`）与多主体群聊（`group`）                 |
+| `conversation_members` | `conversation_id`, `principal_id`, `role` (`owner` \| `admin` \| `member` \| `agent`), `joined_at`, `muted`                                                                                                                                                                                                                                                         | 会话成员表，允许同一群组同时包含人类成员与其个人 Agent                                                        |
+| `messages`             | `id`, `client_msg_id`, `conversation_id`, `sender_principal_id`, `on_behalf_of_human_id`, `reply_to_message_id`, `msg_type` (`text` \| `markdown` \| `approval_card` \| `a2a_task` \| `system`), `content_json`, `server_seq`, `delivery_state` (`local_pending` \| `sent` \| `delivered` \| `failed`), `created_at`, `UNIQUE (sender_principal_id, client_msg_id)` | 统一消息流；按 `(sender_principal_id, client_msg_id)` 保证跨发送者不冲突的幂等去重，`server_seq` 支撑增量同步 |
 
-### 3.2 离线可靠投递与增量同步表
+### 3.2 离线可靠投递、配置与增量同步表
 
-| 表名           | 核心字段（概要）                                                                                                                                                                                       | 说明                                                                  |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| `outbox`       | `id`, `client_msg_id` (UNIQUE), `conversation_id`, `payload_json`, `status` (`queued` \| `in_flight` \| `acked` \| `failed`), `retry_count`, `next_retry_at`, `last_error`, `created_at`, `updated_at` | 本地离线发件箱；断网时消息先落 `messages` 与 `outbox`，重连后幂等重放 |
-| `sync_cursors` | `scope` (PK, 如 `workspace:<id>` 或 `conv:<id>`), `last_seq`, `updated_at`                                                                                                                             | 记录客户端已确认消费的单调递增 `server_seq` 游标                      |
+| 表名            | 核心字段（概要）                                                                                                                                                                                       | 说明                                                                                               |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `outbox`        | `id`, `client_msg_id` (UNIQUE), `conversation_id`, `payload_json`, `status` (`queued` \| `in_flight` \| `acked` \| `failed`), `retry_count`, `next_retry_at`, `last_error`, `created_at`, `updated_at` | 本地离线发件箱（仅针对 `human_dm`/`group`）；支持指数退避、重试上限死信隔离与启动 `in_flight` 恢复 |
+| `sync_cursors`  | `scope` (PK, 如 `workspace:ws_zenvio`), `last_seq`, `updated_at`                                                                                                                                       | 记录客户端已连续确认消费的单调递增 `server_seq` 游标                                               |
+| `relay_configs` | `id`, `server_url`, `token_ref`（仅存 OS Keyring 槽位名）, `auto_connect`, `updated_at`                                                                                                                | 中继服务地址与自动重连配置（Bearer Token 严格隔离在 OS Keyring）                                   |
+| `app_settings`  | `key`, `value`, `updated_at`                                                                                                                                                                           | 本地桌面端配置项（如当前活跃本地身份 `active_human_id`）                                           |
 
 ### 3.3 审批门禁与规则委托表
 
-| 表名                | 核心字段（概要）                                                                                                                                                                                                                                                                                                                                                                       | 说明                                                                       |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `approval_requests` | `id`, `conversation_id`, `message_id`, `agent_principal_id`, `action_type` (`send_message` \| `mcp_tool_call` \| `a2a_delegate`), `target_summary`, `payload_json`, `edited_payload_json`, `rationale`, `status` (`pending` \| `approved` \| `edited_approved` \| `rejected` \| `auto_approved` \| `expired` \| `executed` \| `failed`), `matched_rule_id`, `decided_at`, `created_at` | 结构化审批请求记录；同时关联会话流卡片消息（`message_id`）与右侧审批面板   |
-| `delegation_rules`  | `id`, `owner_human_id`, `name`, `action_type`, `scope_json`（目标会话/联系人、允许的 MCP server/tool 名称、只读约束等）, `decision` (`allow` \| `deny`), `enabled`, `hit_count`, `created_at`, `updated_at`                                                                                                                                                                            | 规则委托白名单；用户在审批卡片勾选“记住此类规则”时生成，支持随时启停与删除 |
+| 表名                | 核心字段（概要）                                                                                                                                                                                                                                                                                                                                                                                      | 说明                                                                                                               |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `approval_requests` | `id`, `conversation_id`, `message_id`, `agent_principal_id`, `action_type` (`send_message` \| `mcp_tool_call` \| `a2a_delegate`), `target_summary`, `payload_json`, `edited_payload_json`, `result_json`, `rationale`, `status` (`pending` \| `approved` \| `edited_approved` \| `rejected` \| `auto_approved` \| `expired` \| `executed` \| `failed`), `matched_rule_id`, `decided_at`, `created_at` | 结构化审批请求记录；更新使用 `WHERE id = ? AND status = 'pending'` 原子 CAS 防重放，`result_json` 记录脱敏执行结果 |
+| `delegation_rules`  | `id`, `owner_human_id`, `name`, `action_type`, `scope_json`（按不可变 ID `targetConversationId` 或 `serverId`+`tool` 与严格 AND 语义匹配）, `decision` (`allow` \| `deny`), `enabled`, `hit_count`, `created_at`, `updated_at`                                                                                                                                                                        | 规则委托白名单/拒绝规则（Deny 优先）；支持随时启停与删除                                                           |
 
-### 3.4 Agent 运行时与外部工具表
+### 3.4 Agent 运行时、A2A 与外部工具表
 
-| 表名            | 核心字段（概要）                                                                                                                                                                                                                          | 说明                             |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
-| `agent_configs` | `id`, `principal_id`, `provider_kind` (`openai_compatible` \| `anthropic`), `base_url`, `model_name`, `api_key_ref`（仅存 Keyring 槽位名，**绝不存明文密钥**）, `system_prompt`, `temperature`, `is_default`, `updated_at`                | 个人 Agent 模型与行为配置        |
-| `mcp_servers`   | `id`, `name`, `transport` (`stdio` \| `http`), `command_or_url`, `args_json`, `env_key_refs_json`（敏感环境变量仅存 Keyring 引用）, `default_tool_policy` (`require_approval` \| `read_only_auto`), `enabled`, `created_at`, `updated_at` | MCP 服务器连接配置与默认审批策略 |
+| 表名            | 核心字段（概要）                                                                                                                                                                                                                      | 说明                                                                |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `agent_configs` | `id`, `principal_id`, `provider_kind` (`openai_compatible` \| `anthropic`), `base_url`, `model_name`, `api_key_ref`（仅存 Keyring 槽位名，**绝不存明文密钥**）, `system_prompt`, `temperature`, `is_default`, `updated_at`            | 个人 Agent 模型与行为配置                                           |
+| `mcp_servers`   | `id`, `name`, `transport` (`stdio` \| `http`), `command_or_url`, `args_json`, `env_key_refs_json`（敏感凭据仅存 Keyring 引用）, `default_tool_policy` (`require_approval` \| `read_only_auto`), `enabled`, `created_at`, `updated_at` | MCP 服务器连接配置与默认审批策略（stdio 禁用通用 Shell 且受限 env） |
+| `a2a_tasks`     | `id`, `initiator_principal_id`, `target_agent_id`, `conversation_id`, `title`, `status`, `summary`, `approval_request_id`, `created_at`, `updated_at`                                                                                 | 工作区内本地 A2A 多 Agent 协同任务状态跟踪与审批联动                |
 
 ---
 

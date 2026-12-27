@@ -56,6 +56,9 @@ mod tests {
             client_msg_id: "cmsg_1".to_string(),
             conversation_id: "conv_1".to_string(),
             sender_principal_id: "human_lin".to_string(),
+            on_behalf_of_human_id: None,
+            reply_to_message_id: None,
+            msg_type: MessageType::Text,
             content: json!({ "text": "你好，静使" }),
         };
         let raw = serde_json::to_string(&frame).expect("serialize frame");

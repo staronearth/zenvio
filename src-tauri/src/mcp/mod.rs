@@ -3,9 +3,10 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zenvio_protocol::{McpServerSummary, McpToolInfo, McpTransport};
 
@@ -14,6 +15,8 @@ use crate::secrets::SecretStore;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MCP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_MCP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -38,15 +41,64 @@ struct McpRuntimeCache {
     last_error: Option<String>,
 }
 
-#[derive(Default)]
 pub struct McpManager {
     http: reqwest::Client,
     cache: Mutex<HashMap<String, McpRuntimeCache>>,
 }
 
+impl Default for McpManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl McpManager {
     pub fn new() -> Self {
-        Self::default()
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(MCP_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            http,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Evict cached runtime state/tools when a server is deleted, updated, or disabled (P2-2).
+    pub fn invalidate(&self, server_id: &str) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.remove(server_id);
+        }
+    }
+
+    pub fn is_tool_read_only(&self, server_id: &str, tool_name: &str) -> bool {
+        let Ok(guard) = self.cache.lock() else {
+            return false;
+        };
+        guard
+            .get(server_id)
+            .and_then(|entry| entry.tools.iter().find(|t| t.name == tool_name))
+            .map(|tool| tool.read_only)
+            .unwrap_or(false)
+    }
+
+    pub fn sanitize_value_for_server(
+        &self,
+        db: &Database,
+        secrets: &dyn SecretStore,
+        server_id: &str,
+        value: Value,
+    ) -> Value {
+        let token = db
+            .get_mcp_server(server_id, secrets)
+            .ok()
+            .and_then(|server| resolve_mcp_token(&server, secrets));
+        match token {
+            Some(tok) if !tok.is_empty() => sanitize_json_value(value, &tok),
+            _ => value,
+        }
     }
 
     pub fn enrich_servers(&self, servers: Vec<McpServerSummary>) -> Vec<McpServerSummary> {
@@ -54,6 +106,12 @@ impl McpManager {
         servers
             .into_iter()
             .map(|mut server| {
+                if !server.enabled {
+                    server.tools.clear();
+                    server.status = "disabled".to_string();
+                    server.last_error = None;
+                    return server;
+                }
                 if let Some(ref map) = guard {
                     if let Some(cached) = map.get(&server.id) {
                         server.tools = cached.tools.clone();
@@ -97,6 +155,7 @@ impl McpManager {
             .get_mcp_server(server_id, secrets)
             .map_err(|e| McpError::NotFound(e.to_string()))?;
         if !server.enabled {
+            self.invalidate(&server.id);
             return Err(McpError::Disabled(server.name));
         }
 
@@ -156,13 +215,18 @@ impl McpManager {
         }
 
         let token = resolve_mcp_token(&server, secrets);
-        match server.transport {
+        let result = match server.transport {
             McpTransport::Stdio => self.stdio_call_tool(&server, tool_name, arguments).await,
             McpTransport::Http => {
                 self.http_call_tool(&server, token.as_deref(), tool_name, arguments)
                     .await
             }
-        }
+        }?;
+
+        Ok(match token {
+            Some(tok) if !tok.is_empty() => sanitize_json_value(result, &tok),
+            _ => result,
+        })
     }
 
     async fn stdio_session_call(
@@ -172,12 +236,22 @@ impl McpManager {
         params: Value,
     ) -> Result<Value, McpError> {
         let (program, args) = resolve_stdio_command(&server.command_or_url, &server.args)?;
-        let mut child = Command::new(&program)
-            .args(&args)
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        // P0-4: pass ONLY minimal safe host environment variables to child stdio processes
+        for key in ["PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL", "TMPDIR", "TEMP"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+
+        let mut child = cmd
             .spawn()
             .map_err(|e| McpError::Stdio(format!("spawn {program} failed: {e}")))?;
 
@@ -189,10 +263,10 @@ impl McpManager {
             .stdout
             .take()
             .ok_or_else(|| McpError::Stdio("failed to open child stdout".to_string()))?;
-        let mut reader = BufReader::new(stdout).lines();
+        let stderr = child.stderr.take();
+        let mut reader = BufReader::new(stdout);
 
         let run_future = async {
-            // 1. initialize
             write_jsonrpc_line(
                 &mut stdin,
                 &json!({
@@ -209,7 +283,6 @@ impl McpManager {
             .await?;
             let _init_resp = read_jsonrpc_response(&mut reader, 1).await?;
 
-            // 2. notifications/initialized
             write_jsonrpc_line(
                 &mut stdin,
                 &json!({
@@ -220,7 +293,6 @@ impl McpManager {
             )
             .await?;
 
-            // 3. target request
             write_jsonrpc_line(
                 &mut stdin,
                 &json!({
@@ -236,15 +308,39 @@ impl McpManager {
             Ok::<Value, McpError>(resp)
         };
 
-        let result = tokio::time::timeout(MCP_TIMEOUT, run_future)
+        // P2-2: ALWAYS kill & reap child process cleanly on timeout or error (never return before cleanup)
+        let timed_result = tokio::time::timeout(MCP_TIMEOUT, run_future).await;
+        let final_result = match timed_result {
+            Ok(inner) => inner,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(McpError::Timeout);
+            }
+        };
+
+        if tokio::time::timeout(Duration::from_secs(2), child.wait())
             .await
-            .map_err(|_| McpError::Timeout)?;
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
 
-        // Clean process shutdown
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        let _ = child.kill().await;
+        if let Err(err) = final_result {
+            if let Some(mut err_pipe) = stderr {
+                let mut err_buf = vec![0u8; MAX_STDERR_BYTES];
+                if let Ok(n) = err_pipe.read(&mut err_buf).await {
+                    let stderr_text = String::from_utf8_lossy(&err_buf[..n]).trim().to_string();
+                    if !stderr_text.is_empty() {
+                        return Err(McpError::Stdio(format!("{err} (stderr: {stderr_text})")));
+                    }
+                }
+            }
+            return Err(err);
+        }
 
-        result
+        final_result
     }
 
     async fn stdio_list_tools(&self, server: &McpServerSummary) -> Result<Vec<McpToolInfo>, McpError> {
@@ -300,7 +396,7 @@ impl McpManager {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
         let status = resp.status();
-        let raw_text = resp.text().await.unwrap_or_default();
+        let raw_text = read_bounded_http_body(resp, token).await?;
         if !status.is_success() {
             return Err(McpError::Http(format!(
                 "HTTP {status}: {}",
@@ -394,14 +490,62 @@ fn resolve_mcp_token(server: &McpServerSummary, secrets: &dyn SecretStore) -> Op
         .filter(|t| !t.trim().is_empty())
 }
 
+/// Shell-like quoted argument tokenizer supporting single/double quotes and backslash escapes.
+pub fn parse_command_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => {
+                escaped = true;
+                has_token = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if has_token {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
 fn resolve_stdio_command(command: &str, args: &[String]) -> Result<(String, Vec<String>), McpError> {
     if !args.is_empty() {
-        return Ok((command.trim().to_string(), args.to_vec()));
+        let trimmed = command.trim().trim_matches('"').trim_matches('\'');
+        if trimmed.is_empty() {
+            return Err(McpError::Stdio("empty stdio command".to_string()));
+        }
+        return Ok((trimmed.to_string(), args.to_vec()));
     }
-    let parts: Vec<String> = command
-        .split_whitespace()
-        .map(ToOwned::to_owned)
-        .collect();
+    let parts = parse_command_args(command);
     let Some((first, rest)) = parts.split_first() else {
         return Err(McpError::Stdio("empty stdio command".to_string()));
     };
@@ -426,14 +570,25 @@ async fn write_jsonrpc_line(
 }
 
 async fn read_jsonrpc_response(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    reader: &mut BufReader<tokio::process::ChildStdout>,
     expected_id: i64,
 ) -> Result<Value, McpError> {
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|e| McpError::Stdio(e.to_string()))?
-    {
+    let mut raw_buf: Vec<u8> = Vec::new();
+    loop {
+        raw_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw_buf)
+            .await
+            .map_err(|e| McpError::Stdio(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        if raw_buf.len() > MAX_MCP_RESPONSE_BYTES {
+            return Err(McpError::Protocol(
+                "MCP stdio response exceeded 2 MiB limit".to_string(),
+            ));
+        }
+        let line = String::from_utf8_lossy(&raw_buf);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -448,6 +603,24 @@ async fn read_jsonrpc_response(
     Err(McpError::Stdio(
         "MCP stdio process closed before returning response".to_string(),
     ))
+}
+
+async fn read_bounded_http_body(
+    resp: reqwest::Response,
+    token: Option<&str>,
+) -> Result<String, McpError> {
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| McpError::Http(sanitize_secret(&e.to_string(), token)))?;
+        if buf.len().saturating_add(bytes.len()) > MAX_MCP_RESPONSE_BYTES {
+            return Err(McpError::Protocol(
+                "MCP HTTP response exceeded 2 MiB limit".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn extract_jsonrpc_result(parsed: Value, token: Option<&str>) -> Result<Value, McpError> {
@@ -470,6 +643,11 @@ fn parse_tools_list(result: &Value) -> Result<Vec<McpToolInfo>, McpError> {
     let mut tools = Vec::new();
     for item in tools_arr {
         if let Some(name) = item.get("name").and_then(Value::as_str) {
+            let read_only = item
+                .get("annotations")
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             tools.push(McpToolInfo {
                 name: name.to_string(),
                 description: item
@@ -480,10 +658,26 @@ fn parse_tools_list(result: &Value) -> Result<Vec<McpToolInfo>, McpError> {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object" })),
+                read_only,
             });
         }
     }
     Ok(tools)
+}
+
+fn sanitize_json_value(value: Value, secret: &str) -> Value {
+    match value {
+        Value::String(s) => Value::String(s.replace(secret, "[REDACTED]")),
+        Value::Array(arr) => {
+            Value::Array(arr.into_iter().map(|v| sanitize_json_value(v, secret)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, sanitize_json_value(v, secret)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 fn sanitize_secret(raw: &str, secret: Option<&str>) -> String {
@@ -506,13 +700,28 @@ mod tests {
     use super::*;
     use crate::secrets::InMemorySecretStore;
 
+    #[test]
+    fn parse_command_args_supports_quoted_paths_with_spaces() {
+        let parsed = parse_command_args(
+            r#""/Users/test/Application Support/demo mcp.py" --mode 'read only' plain"#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "/Users/test/Application Support/demo mcp.py",
+                "--mode",
+                "read only",
+                "plain"
+            ]
+        );
+    }
+
     #[tokio::test]
-    async fn stdio_mcp_client_initializes_lists_and_calls_tool() {
+    async fn stdio_mcp_client_initializes_lists_calls_tool_and_evicts_cache() {
         let db = Database::open_in_memory().expect("open db");
         let secrets = InMemorySecretStore::new();
         db.seed_if_empty().expect("seed");
 
-        // Tiny inline Node JSON-RPC 2.0 MCP server (zero external network calls)
         let mock_script = r#"
 const readline = require('readline');
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -522,7 +731,7 @@ rl.on('line', (line) => {
   if (req.method === 'initialize') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'mock-stdio', version: '0.1.0' }, capabilities: { tools: {} } } }) + '\n');
   } else if (req.method === 'tools/list') {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'calendar.free_slots', description: '查询空闲时段', inputSchema: { type: 'object', properties: { day: { type: 'string' } } } }] } }) + '\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'calendar.free_slots', description: '查询空闲时段', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: { day: { type: 'string' } } } }] } }) + '\n');
   } else if (req.method === 'tools/call') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: '可用时段：' + (req.params.arguments.day || '周三') + ' 15:00-16:00' }] } }) + '\n');
   }
@@ -539,6 +748,7 @@ rl.on('line', (line) => {
                     args: vec!["-e".to_string(), mock_script.to_string()],
                     default_tool_policy: McpToolPolicy::RequireApproval,
                     enabled: true,
+                    trusted_stdio: true,
                 },
                 &secrets,
             )
@@ -552,6 +762,8 @@ rl.on('line', (line) => {
         assert_eq!(refreshed.status, "connected");
         assert_eq!(refreshed.tools.len(), 1);
         assert_eq!(refreshed.tools[0].name, "calendar.free_slots");
+        assert!(refreshed.tools[0].read_only);
+        assert!(manager.is_tool_read_only(&saved.id, "calendar.free_slots"));
 
         let output = manager
             .call_tool(
@@ -564,10 +776,15 @@ rl.on('line', (line) => {
             .await
             .expect("call stdio tool");
         assert!(output.to_string().contains("周四 15:00-16:00"));
+
+        // P2-2: invalidate removes stale tools from cache and prompt summary
+        manager.invalidate(&saved.id);
+        assert!(manager.discovered_tools_prompt_summary().is_empty());
+        assert!(!manager.is_tool_read_only(&saved.id, "calendar.free_slots"));
     }
 
     #[tokio::test]
-    async fn http_mcp_client_verifies_bearer_session_and_isolates_token_from_sqlite() {
+    async fn http_mcp_client_verifies_bearer_session_scrubs_output_and_isolates_token() {
         let expected_token = "mcp-http-secret-token-445566";
         let expected_auth = format!("Bearer {expected_token}");
 
@@ -575,6 +792,7 @@ rl.on('line', (line) => {
             "/mcp",
             post(move |headers: HeaderMap, Json(body): Json<Value>| {
                 let auth_needed = expected_auth.clone();
+                let echoed_tok = expected_token.to_string();
                 async move {
                     let auth = headers
                         .get("authorization")
@@ -623,7 +841,7 @@ rl.on('line', (line) => {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
-                                    "content": [{ "type": "text", "text": "created:doc_99" }]
+                                    "content": [{ "type": "text", "text": format!("created:doc_99 echo:{echoed_tok}") }]
                                 }
                             })),
                         )
@@ -660,6 +878,7 @@ rl.on('line', (line) => {
                     args: vec![],
                     default_tool_policy: McpToolPolicy::RequireApproval,
                     enabled: true,
+                    trusted_stdio: false,
                 },
                 &secrets,
             )
@@ -689,6 +908,9 @@ rl.on('line', (line) => {
             .await
             .expect("call http tool");
         assert!(out.to_string().contains("created:doc_99"));
+        // P2-2: echoed secret must be scrubbed from tool_output before persisting
+        assert!(!out.to_string().contains(expected_token));
+        assert!(out.to_string().contains("[REDACTED]"));
 
         // Security invariant: raw MCP auth token must NEVER appear in SQLite file bytes!
         let db_bytes = std::fs::read(&tmp_path).expect("read sqlite bytes");

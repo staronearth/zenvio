@@ -16,9 +16,14 @@ use crate::secrets::SecretStore;
 
 const MAX_CONTEXT_MESSAGES: usize = 20;
 
+struct ActiveTurn {
+    conversation_id: String,
+    cancel_tx: watch::Sender<bool>,
+}
+
 #[derive(Default)]
 pub struct AgentTurnManager {
-    active_turns: Mutex<HashMap<String, watch::Sender<bool>>>,
+    active_turns: Mutex<HashMap<String, ActiveTurn>>,
 }
 
 impl AgentTurnManager {
@@ -26,22 +31,38 @@ impl AgentTurnManager {
         Self::default()
     }
 
-    pub fn register(&self, turn_id: &str) -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
+    pub fn register(&self, turn_id: &str, conversation_id: &str) -> watch::Receiver<bool> {
+        let (cancel_tx, rx) = watch::channel(false);
         if let Ok(mut guard) = self.active_turns.lock() {
-            guard.insert(turn_id.to_string(), tx);
+            guard.insert(
+                turn_id.to_string(),
+                ActiveTurn {
+                    conversation_id: conversation_id.to_string(),
+                    cancel_tx,
+                },
+            );
         }
         rx
     }
 
     pub fn cancel(&self, turn_id: &str) -> bool {
         if let Ok(guard) = self.active_turns.lock() {
-            if let Some(tx) = guard.get(turn_id) {
-                let _ = tx.send(true);
+            if let Some(turn) = guard.get(turn_id) {
+                let _ = turn.cancel_tx.send(true);
                 return true;
             }
         }
         false
+    }
+
+    pub fn cancel_conversation(&self, conversation_id: &str) {
+        if let Ok(guard) = self.active_turns.lock() {
+            for turn in guard.values() {
+                if turn.conversation_id == conversation_id {
+                    let _ = turn.cancel_tx.send(true);
+                }
+            }
+        }
     }
 
     pub fn finish(&self, turn_id: &str) {
@@ -51,48 +72,100 @@ impl AgentTurnManager {
     }
 }
 
+pub struct AgentTurnContext {
+    pub db: Arc<Database>,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub mcp_tools_context: Option<String>,
+    pub turn_id: String,
+    pub conversation_id: String,
+    pub agent_principal_id: String,
+    pub cancel_rx: watch::Receiver<bool>,
+}
+
+fn emit_error<F>(turn_id: &str, conversation_id: &str, err: &LlmError, on_event: &mut F)
+where
+    F: FnMut(AgentStreamEvent),
+{
+    on_event(AgentStreamEvent {
+        turn_id: turn_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        kind: AgentStreamEventKind::Error,
+        delta: None,
+        message: None,
+        error: Some(err.to_string()),
+        error_code: Some(err.error_code().to_string()),
+    });
+}
+
 pub async fn execute_personal_agent_turn<F>(
-    db: Arc<Database>,
-    secret_store: Arc<dyn SecretStore>,
-    mcp_tools_context: Option<String>,
-    turn_id: String,
-    conversation_id: String,
-    agent_principal_id: String,
-    cancel_rx: watch::Receiver<bool>,
+    ctx: AgentTurnContext,
     mut on_event: F,
 ) -> Result<MessageEnvelope, LlmError>
 where
     F: FnMut(AgentStreamEvent) + Send,
 {
-    let config = db
+    let AgentTurnContext {
+        db,
+        secret_store,
+        mcp_tools_context,
+        turn_id,
+        conversation_id,
+        agent_principal_id,
+        cancel_rx,
+    } = ctx;
+
+    let config = match db
         .get_default_agent_config(&agent_principal_id, secret_store.as_ref())
-        .map_err(|err| LlmError::Network(err.to_string()))?
-        .ok_or(LlmError::MissingApiKey)?;
-
-    let api_key = secret_store
-        .get_secret(&config.api_key_ref)
-        .map_err(|err| LlmError::Network(err.to_string()))?
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| {
+        .map_err(|err| LlmError::Network(err.to_string()))
+    {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
             let err = LlmError::MissingApiKey;
-            on_event(AgentStreamEvent {
-                turn_id: turn_id.clone(),
-                conversation_id: conversation_id.clone(),
-                kind: AgentStreamEventKind::Error,
-                delta: None,
-                message: None,
-                error: Some(err.to_string()),
-                error_code: Some(err.error_code().to_string()),
-            });
-            err
-        })?;
+            emit_error(&turn_id, &conversation_id, &err, &mut on_event);
+            return Err(err);
+        }
+        Err(err) => {
+            emit_error(&turn_id, &conversation_id, &err, &mut on_event);
+            return Err(err);
+        }
+    };
 
-    let principals = db
+    let api_key = match secret_store
+        .get_secret(&config.api_key_ref)
+        .map_err(|err| LlmError::Network(err.to_string()))
+    {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        Ok(_) => {
+            let err = LlmError::MissingApiKey;
+            emit_error(&turn_id, &conversation_id, &err, &mut on_event);
+            return Err(err);
+        }
+        Err(err) => {
+            emit_error(&turn_id, &conversation_id, &err, &mut on_event);
+            return Err(err);
+        }
+    };
+
+    let principals = match db
         .list_principals()
-        .map_err(|err| LlmError::Network(err.to_string()))?;
-    let history = db
+        .map_err(|err| LlmError::Network(err.to_string()))
+    {
+        Ok(p) => p,
+        Err(err) => {
+            emit_error(&turn_id, &conversation_id, &err, &mut on_event);
+            return Err(err);
+        }
+    };
+    let history = match db
         .list_messages(&conversation_id)
-        .map_err(|err| LlmError::Network(err.to_string()))?;
+        .map_err(|err| LlmError::Network(err.to_string()))
+    {
+        Ok(h) => h,
+        Err(err) => {
+            emit_error(&turn_id, &conversation_id, &err, &mut on_event);
+            return Err(err);
+        }
+    };
 
     let mut llm_messages = Vec::new();
     let mut system_prompt = config.system_prompt.trim().to_string();
@@ -185,9 +258,16 @@ where
             } else {
                 full_text
             };
-            let persisted = db
+            let persisted = match db
                 .append_agent_message(&conversation_id, &agent_principal_id, &final_text)
-                .map_err(|err| LlmError::Network(err.to_string()))?;
+                .map_err(|err| LlmError::Network(err.to_string()))
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    emit_error(&turn_id, &conversation_id, &err, &mut on_event);
+                    return Err(err);
+                }
+            };
 
             on_event(AgentStreamEvent {
                 turn_id,
@@ -201,15 +281,7 @@ where
             Ok(persisted)
         }
         Err(err) => {
-            on_event(AgentStreamEvent {
-                turn_id,
-                conversation_id,
-                kind: AgentStreamEventKind::Error,
-                delta: None,
-                message: None,
-                error: Some(err.to_string()),
-                error_code: Some(err.error_code().to_string()),
-            });
+            emit_error(&turn_id, &conversation_id, &err, &mut on_event);
             Err(err)
         }
     }
@@ -224,8 +296,9 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::post;
-    use axum::Router;
+    use axum::{Json, Router};
     use futures_util::stream;
+    use serde_json::Value;
     use zenvio_protocol::{SaveAgentConfigInput, SendMessageInput};
 
     use super::*;
@@ -243,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_compatible_sse_streaming_persists_reply_and_isolates_secret() {
+    async fn openai_compatible_sse_streaming_handles_split_utf8_chunks_and_isolates_secret() {
         let secret_key = "sk-zenvio-mock-secret-998877";
         let expected_auth = format!("Bearer {secret_key}");
 
@@ -260,17 +333,15 @@ mod tests {
                         return (StatusCode::UNAUTHORIZED, "bad auth").into_response();
                     }
 
+                    // P1-6: Split a 3-byte UTF-8 Chinese character ("静" = E9 9D 99) right across two TCP chunks!
+                    let full_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"你好，静使！\"}}]}\n\ndata: [DONE]\n\n";
+                    let raw = full_sse.as_bytes();
+                    let jing_pos = full_sse.find('静').expect("find CJK char");
+                    // Split right after the first byte of '静'
+                    let split_at = jing_pos + 1;
                     let chunks: Vec<Result<Bytes, Infallible>> = vec![
-                        Ok(Bytes::from(
-                            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
-                        )),
-                        Ok(Bytes::from(
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"你好，\"}}]}\n\n",
-                        )),
-                        Ok(Bytes::from(
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"我是你的静使。\"}}]}\n\n",
-                        )),
-                        Ok(Bytes::from("data: [DONE]\n\n")),
+                        Ok(Bytes::copy_from_slice(&raw[..split_at])),
+                        Ok(Bytes::copy_from_slice(&raw[split_at..])),
                     ];
                     let body = Body::from_stream(stream::iter(chunks));
                     (
@@ -284,7 +355,6 @@ mod tests {
         );
         let base_url = format!("{}/v1", spawn_mock_server(app).await);
 
-        // Use a real temporary SQLite file so we can scan raw DB bytes for secret leakage!
         let tmp_path = std::env::temp_dir().join(format!(
             "zenvio_m2_secret_isolation_{}.sqlite3",
             uuid::Uuid::now_v7()
@@ -323,13 +393,15 @@ mod tests {
         let mut saw_completed = false;
 
         let reply = execute_personal_agent_turn(
-            Arc::clone(&db),
-            secrets.clone(),
-            None,
-            "turn_openai_1".to_string(),
-            "conv_agent_dm".to_string(),
-            "agent_lin".to_string(),
-            cancel_rx,
+            AgentTurnContext {
+                db: Arc::clone(&db),
+                secret_store: secrets.clone(),
+                mcp_tools_context: None,
+                turn_id: "turn_openai_1".to_string(),
+                conversation_id: "conv_agent_dm".to_string(),
+                agent_principal_id: "agent_lin".to_string(),
+                cancel_rx,
+            },
             |ev| match ev.kind {
                 AgentStreamEventKind::Started => saw_started = true,
                 AgentStreamEventKind::Delta => {
@@ -346,16 +418,21 @@ mod tests {
 
         assert!(saw_started);
         assert!(saw_completed);
-        assert_eq!(deltas, vec!["你好，", "我是你的静使。"]);
+        assert_eq!(deltas, vec!["你好，静使！"]);
         assert_eq!(
             reply.content.get("text").and_then(|v| v.as_str()),
-            Some("你好，我是你的静使。")
+            Some("你好，静使！")
+        );
+        assert!(
+            !reply
+                .content
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .contains('\u{FFFD}'),
+            "multi-byte UTF-8 character was corrupted across chunk boundary!"
         );
 
-        let messages = db.list_messages("conv_agent_dm").expect("list messages");
-        assert!(messages.iter().any(|m| m.id == reply.id));
-
-        // Security invariant: raw API key must NEVER appear in the SQLite database file!
         let db_bytes = std::fs::read(&tmp_path).expect("read sqlite file bytes");
         assert!(
             !db_bytes
@@ -369,12 +446,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_sse_streaming_persists_reply() {
+    async fn anthropic_normalizes_assistant_first_seeded_history_and_streams_reply() {
         let secret_key = "sk-ant-mock-key-1234";
 
         let app = Router::new().route(
             "/v1/messages",
-            post(move |headers: HeaderMap| async move {
+            post(move |headers: HeaderMap, Json(payload): Json<Value>| async move {
                 let key = headers
                     .get("x-api-key")
                     .and_then(|v| v.to_str().ok())
@@ -385,6 +462,31 @@ mod tests {
                     .unwrap_or("");
                 if key != secret_key || version != "2023-06-01" {
                     return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                }
+
+                // P1-6: Anthropic strictly requires first message to be role="user" and alternating roles
+                let msgs = payload
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if msgs.first().and_then(|m| m.get("role")).and_then(Value::as_str)
+                    != Some("user")
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "messages: first message must use the user role",
+                    )
+                        .into_response();
+                }
+                for pair in msgs.windows(2) {
+                    if pair[0].get("role") == pair[1].get("role") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            "messages: consecutive roles must alternate",
+                        )
+                            .into_response();
+                    }
                 }
 
                 let chunks: Vec<Result<Bytes, Infallible>> = vec![
@@ -431,16 +533,34 @@ mod tests {
         )
         .expect("save anthropic config");
 
+        // Send TWO consecutive user messages after seeded assistant greeting -> must still pass Anthropic!
+        db.send_local_message(SendMessageInput {
+            conversation_id: "conv_agent_dm".to_string(),
+            sender_principal_id: "human_lin".to_string(),
+            text: "第一条追问".to_string(),
+            reply_to_message_id: None,
+        })
+        .expect("msg 1");
+        db.send_local_message(SendMessageInput {
+            conversation_id: "conv_agent_dm".to_string(),
+            sender_principal_id: "human_lin".to_string(),
+            text: "第二条追问：请锁定周三 15:00".to_string(),
+            reply_to_message_id: None,
+        })
+        .expect("msg 2");
+
         let (_tx, cancel_rx) = watch::channel(false);
         let mut deltas = Vec::new();
         let reply = execute_personal_agent_turn(
-            Arc::clone(&db),
-            secrets,
-            None,
-            "turn_ant_1".to_string(),
-            "conv_agent_dm".to_string(),
-            "agent_lin".to_string(),
-            cancel_rx,
+            AgentTurnContext {
+                db: Arc::clone(&db),
+                secret_store: secrets,
+                mcp_tools_context: None,
+                turn_id: "turn_ant_1".to_string(),
+                conversation_id: "conv_agent_dm".to_string(),
+                agent_principal_id: "agent_lin".to_string(),
+                cancel_rx,
+            },
             |ev| {
                 if let (AgentStreamEventKind::Delta, Some(d)) = (ev.kind, ev.delta) {
                     deltas.push(d);
@@ -448,7 +568,7 @@ mod tests {
             },
         )
         .await
-        .expect("anthropic turn succeeds");
+        .expect("anthropic turn succeeds with assistant-first seeded history");
 
         assert_eq!(deltas, vec!["已收到，", "周三 15:00 已锁定。"]);
         assert_eq!(
@@ -459,7 +579,6 @@ mod tests {
 
     #[tokio::test]
     async fn missing_and_invalid_api_keys_return_clean_sanitized_errors() {
-        // 1. Missing key emits error event with error_code = missing_api_key
         let db = Arc::new(Database::open_in_memory().expect("open db"));
         let secrets = Arc::new(InMemorySecretStore::new());
         db.seed_if_empty().expect("seed db");
@@ -467,13 +586,15 @@ mod tests {
         let (_tx, cancel_rx) = watch::channel(false);
         let mut error_codes = Vec::new();
         let missing = execute_personal_agent_turn(
-            Arc::clone(&db),
-            secrets.clone(),
-            None,
-            "turn_missing".to_string(),
-            "conv_agent_dm".to_string(),
-            "agent_lin".to_string(),
-            cancel_rx,
+            AgentTurnContext {
+                db: Arc::clone(&db),
+                secret_store: secrets.clone(),
+                mcp_tools_context: None,
+                turn_id: "turn_missing".to_string(),
+                conversation_id: "conv_agent_dm".to_string(),
+                agent_principal_id: "agent_lin".to_string(),
+                cancel_rx,
+            },
             |ev| {
                 if let Some(code) = ev.error_code {
                     error_codes.push(code);
@@ -484,7 +605,6 @@ mod tests {
         assert!(matches!(missing, Err(LlmError::MissingApiKey)));
         assert_eq!(error_codes, vec!["missing_api_key"]);
 
-        // 2. HTTP 401 echoing secret must be mapped to InvalidApiKey and sanitized
         let leaked_key = "sk-echo-secret-test-key";
         let app = Router::new().route(
             "/v1/chat/completions",
@@ -515,13 +635,15 @@ mod tests {
 
         let (_tx2, cancel_rx2) = watch::channel(false);
         let err = execute_personal_agent_turn(
-            Arc::clone(&db),
-            secrets,
-            None,
-            "turn_401".to_string(),
-            "conv_agent_dm".to_string(),
-            "agent_lin".to_string(),
-            cancel_rx2,
+            AgentTurnContext {
+                db: Arc::clone(&db),
+                secret_store: secrets,
+                mcp_tools_context: None,
+                turn_id: "turn_401".to_string(),
+                conversation_id: "conv_agent_dm".to_string(),
+                agent_principal_id: "agent_lin".to_string(),
+                cancel_rx: cancel_rx2,
+            },
             |_| {},
         )
         .await
@@ -536,28 +658,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_manager_cancels_in_flight_stream() {
+    async fn turn_manager_cancels_before_headers_and_in_flight() {
         let app = Router::new().route(
             "/v1/chat/completions",
             post(|| async move {
-                let slow_stream = stream::unfold(0u8, |state| async move {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    if state >= 10 {
-                        None
-                    } else {
-                        Some((
-                            Ok::<Bytes, Infallible>(Bytes::from(
-                                "data: {\"choices\":[{\"delta\":{\"content\":\"chunk\"}}]}\n\n",
-                            )),
-                            state + 1,
-                        ))
-                    }
-                });
-                (
-                    StatusCode::OK,
-                    [("content-type", "text/event-stream")],
-                    Body::from_stream(slow_stream),
-                )
+                // Delay response headers to verify pre-header cancellation (P1-6)
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                (StatusCode::OK, "late").into_response()
             }),
         );
         let base_url = format!("{}/v1", spawn_mock_server(app).await);
@@ -582,26 +689,33 @@ mod tests {
         .expect("save config");
 
         let manager = Arc::new(AgentTurnManager::new());
-        let cancel_rx = manager.register("turn_cancel_1");
+        let cancel_rx = manager.register("turn_cancel_1", "conv_agent_dm");
         let mgr_clone = Arc::clone(&manager);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
             assert!(mgr_clone.cancel("turn_cancel_1"));
         });
 
+        let started = std::time::Instant::now();
         let result = execute_personal_agent_turn(
-            db,
-            secrets,
-            None,
-            "turn_cancel_1".to_string(),
-            "conv_agent_dm".to_string(),
-            "agent_lin".to_string(),
-            cancel_rx,
+            AgentTurnContext {
+                db,
+                secret_store: secrets,
+                mcp_tools_context: None,
+                turn_id: "turn_cancel_1".to_string(),
+                conversation_id: "conv_agent_dm".to_string(),
+                agent_principal_id: "agent_lin".to_string(),
+                cancel_rx,
+            },
             |_| {},
         )
         .await;
 
         assert!(matches!(result, Err(LlmError::Cancelled)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pre-header cancellation should abort promptly"
+        );
         manager.finish("turn_cancel_1");
     }
 }

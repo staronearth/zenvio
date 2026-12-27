@@ -45,6 +45,75 @@ export function isTauriRuntime(): boolean {
   );
 }
 
+const BLOCKED_STDIO_SHELLS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "ash",
+  "csh",
+  "tcsh",
+  "ksh",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+  "wsl",
+  "wsl.exe",
+]);
+
+/** Shell-like quoted argument tokenizer supporting spaces inside single/double quotes. */
+export function parseCommandArgs(raw: string): string[] {
+  const args: string[] = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let hasToken = false;
+
+  for (const ch of raw) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch) && !inSingle && !inDouble) {
+      if (hasToken) {
+        args.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (hasToken) {
+    args.push(current);
+  }
+  return args;
+}
+
 export function createFallbackWorkbenchSnapshot(): WorkbenchSnapshot {
   const t0 = "2026-12-27T09:00:00Z";
   const t1 = "2026-12-27T09:12:00Z";
@@ -686,16 +755,32 @@ export class InMemoryWorkbenchBackend {
   }
 
   sendMessage(input: SendMessageInput): SendMessageOutput {
+    return this.insertMessageInternal(input, false);
+  }
+
+  private insertMessageInternal(
+    input: SendMessageInput,
+    allowAgentSender: boolean,
+  ): SendMessageOutput {
     const trimmed = input.text.trim();
     if (!trimmed) {
       throw new Error("message text cannot be empty");
     }
 
+    const sender = this.snapshot.principals.find((p) => p.id === input.senderPrincipalId);
+    if (!allowAgentSender && sender?.kind === "personal_agent") {
+      throw new Error(
+        "个人静使外发消息必须经过 Approval Gate 审批门禁，禁止直接通过 sendMessage 发送",
+      );
+    }
+
+    const conv = this.snapshot.conversations.find((c) => c.id === input.conversationId);
+    const isPrivateAgentDm = conv?.kind === "agent_dm";
+
     const now = new Date().toISOString();
     const seqId = this.counter++;
     const msgId = `msg_local_${seqId}`;
     const clientMsgId = `cmsg_local_${seqId}`;
-    const sender = this.snapshot.principals.find((p) => p.id === input.senderPrincipalId);
 
     const message: MessageEnvelope = {
       id: msgId,
@@ -707,34 +792,40 @@ export class InMemoryWorkbenchBackend {
       msgType: "text",
       content: { text: trimmed },
       serverSeq: null,
-      deliveryState: "local_pending",
+      deliveryState: isPrivateAgentDm ? "delivered" : "local_pending",
       createdAt: now,
     };
 
-    const outboxItem: OutboxItem = {
-      id: `out_local_${seqId}`,
-      clientMsgId,
-      conversationId: input.conversationId,
-      payload: {
-        messageId: msgId,
-        clientMsgId,
-        conversationId: input.conversationId,
-        senderPrincipalId: input.senderPrincipalId,
-        content: message.content,
-      },
-      status: "queued",
-      retryCount: 0,
-      nextRetryAt: null,
-      lastError: null,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const outboxItem: OutboxItem | null = isPrivateAgentDm
+      ? null
+      : {
+          id: `out_local_${seqId}`,
+          clientMsgId,
+          conversationId: input.conversationId,
+          payload: {
+            messageId: msgId,
+            clientMsgId,
+            conversationId: input.conversationId,
+            senderPrincipalId: input.senderPrincipalId,
+            onBehalfOfHumanId: sender?.ownerHumanId ?? null,
+            replyToMessageId: input.replyToMessageId,
+            msgType: "text",
+            content: message.content,
+          },
+          status: "queued",
+          retryCount: 0,
+          nextRetryAt: null,
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+        };
 
     const list = this.snapshot.messagesByConversation[input.conversationId] ?? [];
     this.snapshot.messagesByConversation[input.conversationId] = [...list, message];
-    this.snapshot.outboxPendingCount += 1;
+    if (outboxItem) {
+      this.snapshot.outboxPendingCount += 1;
+    }
 
-    const conv = this.snapshot.conversations.find((c) => c.id === input.conversationId);
     if (conv) {
       conv.lastMessageId = msgId;
       conv.lastActivityAt = now;
@@ -742,7 +833,7 @@ export class InMemoryWorkbenchBackend {
 
     return {
       message: structuredClone(message),
-      outboxItem: structuredClone(outboxItem),
+      outboxItem: outboxItem ? structuredClone(outboxItem) : null,
     };
   }
 
@@ -880,6 +971,46 @@ export class InMemoryWorkbenchBackend {
     if (!existing) {
       throw new Error(`approval ${input.approvalId} not found`);
     }
+    // P0-3: guard against concurrent/duplicate decisions
+    if (existing.status !== "pending") {
+      throw new Error(
+        `approval ${input.approvalId} already decided with status ${existing.status}`,
+      );
+    }
+
+    const editedPayload =
+      input.decision === "edit_and_send" ? structuredClone(input.editedPayload) : null;
+    if (input.decision === "edit_and_send" && !editedPayload) {
+      throw new Error("EditAndSend 必须提供编辑后的内容或参数");
+    }
+
+    const effectivePayload = editedPayload ?? existing.payload;
+
+    // P1-5: validate payload before mutating status or persisting delegation rules
+    if (input.decision === "approve" || input.decision === "edit_and_send") {
+      if (existing.actionType === "send_message" || existing.actionType === "a2a_delegate") {
+        const text = typeof effectivePayload.text === "string" ? effectivePayload.text.trim() : "";
+        if (!text) {
+          throw new Error("审批发送的消息内容不能为空");
+        }
+      } else if (existing.actionType === "mcp_tool_call") {
+        const server =
+          typeof effectivePayload.serverId === "string"
+            ? effectivePayload.serverId.trim()
+            : typeof effectivePayload.server === "string"
+              ? effectivePayload.server.trim()
+              : "";
+        const tool =
+          typeof effectivePayload.tool === "string"
+            ? effectivePayload.tool.trim()
+            : typeof effectivePayload.toolName === "string"
+              ? effectivePayload.toolName.trim()
+              : "";
+        if (!server || !tool) {
+          throw new Error("MCP 工具审批参数缺少有效的 serverId/server 或 tool 字段");
+        }
+      }
+    }
 
     const now = new Date().toISOString();
     const statusMap = {
@@ -890,21 +1021,35 @@ export class InMemoryWorkbenchBackend {
 
     existing.status = statusMap[input.decision];
     existing.decidedAt = now;
-    existing.editedPayload =
-      input.decision === "edit_and_send" ? structuredClone(input.editedPayload) : null;
+    existing.editedPayload = editedPayload;
 
     let createdRule: DelegationRule | null = null;
     if (input.rememberRule && input.decision !== "reject") {
       const ruleId = `rule_local_${this.counter++}`;
+      const scope: Record<string, unknown> =
+        existing.actionType === "mcp_tool_call"
+          ? {
+              serverId:
+                typeof effectivePayload.serverId === "string"
+                  ? effectivePayload.serverId
+                  : effectivePayload.server,
+              tool:
+                typeof effectivePayload.tool === "string"
+                  ? effectivePayload.tool
+                  : effectivePayload.toolName,
+            }
+          : {
+              targetConversationId:
+                typeof effectivePayload.targetConversationId === "string"
+                  ? effectivePayload.targetConversationId
+                  : existing.conversationId,
+            };
       createdRule = {
         id: ruleId,
         ownerHumanId: this.snapshot.currentHuman.id,
         name: input.ruleName?.trim() || `允许自动执行：${existing.targetSummary}`,
         actionType: existing.actionType,
-        scope: {
-          targetSummary: existing.targetSummary,
-          actionType: existing.actionType,
-        },
+        scope,
         decision: "allow",
         enabled: true,
         hitCount: 1,
@@ -920,9 +1065,8 @@ export class InMemoryWorkbenchBackend {
 
     if (
       (input.decision === "approve" || input.decision === "edit_and_send") &&
-      existing.actionType === "send_message"
+      (existing.actionType === "send_message" || existing.actionType === "a2a_delegate")
     ) {
-      const effectivePayload = existing.editedPayload ?? existing.payload;
       const targetConv =
         typeof effectivePayload.targetConversationId === "string"
           ? effectivePayload.targetConversationId
@@ -930,19 +1074,21 @@ export class InMemoryWorkbenchBackend {
       const text = typeof effectivePayload.text === "string" ? effectivePayload.text.trim() : "";
 
       if (text) {
-        const sent = this.sendMessage({
-          conversationId: targetConv,
-          senderPrincipalId: existing.agentPrincipalId,
-          text,
-          replyToMessageId: null,
-        });
+        const sent = this.insertMessageInternal(
+          {
+            conversationId: targetConv,
+            senderPrincipalId: existing.agentPrincipalId,
+            text,
+            replyToMessageId: null,
+          },
+          true,
+        );
         emittedMessage = sent.message;
       }
     } else if (
       (input.decision === "approve" || input.decision === "edit_and_send") &&
       existing.actionType === "mcp_tool_call"
     ) {
-      const effectivePayload = existing.editedPayload ?? existing.payload;
       const toolLabel = typeof effectivePayload.tool === "string" ? effectivePayload.tool : "tool";
       toolOutput = {
         ok: true,
@@ -1000,9 +1146,34 @@ export class InMemoryWorkbenchBackend {
     if (!name || !commandOrUrl) {
       throw new Error("MCP server name and commandOrUrl are required");
     }
+    if (input.transport === "http") {
+      const lower = commandOrUrl.toLowerCase();
+      const validHttp =
+        lower.startsWith("https://") ||
+        lower.startsWith("http://127.0.0.1") ||
+        lower.startsWith("http://localhost") ||
+        lower.startsWith("http://[::1]");
+      if (!validHttp) {
+        throw new Error(
+          "HTTP MCP 服务仅允许 https://（或本地开发 http://127.0.0.1 / http://localhost）",
+        );
+      }
+    } else {
+      if (input.enabled && !input.trustedStdio) {
+        throw new Error("启用本地 stdio MCP 服务前必须先显式确认信任该命令");
+      }
+      const first = commandOrUrl.split(/\s+/)[0]?.replace(/^['"]|['"]$/g, "") ?? "";
+      const base = first.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+      if (!base || BLOCKED_STDIO_SHELLS.has(base)) {
+        throw new Error(`安全策略禁止将通用 Shell 解释器 (${base}) 配置为 stdio MCP 启动命令`);
+      }
+    }
     const id = input.id?.trim() || `mcp_local_${this.counter++}`;
     const tokenRef = input.transport === "http" ? `zenvio:keyring:mcp:${id}` : null;
     const existing = this.snapshot.mcpServers.find((s) => s.id === id);
+    if (input.transport === "stdio" && existing?.tokenRef) {
+      this.secrets.delete(existing.tokenRef);
+    }
     const next: McpServerSummary = {
       id,
       name,
@@ -1079,22 +1250,55 @@ export class InMemoryWorkbenchBackend {
     return structuredClone(server);
   }
 
-  private findMatchingAllowRule(
+  private ruleMatchesScope(
+    scope: Record<string, unknown>,
+    targetSummary: string,
+    payload: Record<string, unknown>,
+  ): boolean {
+    let checked = 0;
+    if (typeof scope.targetConversationId === "string") {
+      checked += 1;
+      if (payload.targetConversationId !== scope.targetConversationId) return false;
+    }
+    if (typeof scope.targetSummary === "string") {
+      checked += 1;
+      if (targetSummary !== scope.targetSummary) return false;
+    }
+    if (typeof scope.serverId === "string") {
+      checked += 1;
+      if (payload.serverId !== scope.serverId && payload.server !== scope.serverId) return false;
+    }
+    if (typeof scope.server === "string") {
+      checked += 1;
+      if (payload.server !== scope.server && payload.serverId !== scope.server) return false;
+    }
+    if (typeof scope.tool === "string") {
+      checked += 1;
+      if (payload.tool !== scope.tool && payload.toolName !== scope.tool) return false;
+    }
+    if (typeof scope.mode === "string") {
+      checked += 1;
+      if (scope.mode !== "read_only" || payload.readOnly !== true) return false;
+    }
+    return checked > 0;
+  }
+
+  private findMatchingRule(
     actionType: ApprovalRequest["actionType"],
     targetSummary: string,
     payload: Record<string, unknown>,
   ): DelegationRule | undefined {
-    return this.snapshot.delegationRules.find((r) => {
-      if (!r.enabled || r.decision !== "allow" || r.actionType !== actionType) return false;
-      if (r.scope.targetSummary === targetSummary) return true;
-      if (
-        typeof r.scope.server === "string" &&
-        (payload.server === r.scope.server || payload.serverId === r.scope.server)
-      ) {
-        return !r.scope.tool || payload.tool === r.scope.tool;
-      }
-      return false;
-    });
+    const active = this.snapshot.delegationRules.filter(
+      (r) => r.enabled && r.actionType === actionType,
+    );
+    // Deny-first priority (P1-4)
+    const denied = active.find(
+      (r) => r.decision === "deny" && this.ruleMatchesScope(r.scope, targetSummary, payload),
+    );
+    if (denied) return denied;
+    return active.find(
+      (r) => r.decision === "allow" && this.ruleMatchesScope(r.scope, targetSummary, payload),
+    );
   }
 
   callMcpTool(input: McpToolCallInput): ProposalOutcome {
@@ -1104,15 +1308,46 @@ export class InMemoryWorkbenchBackend {
     if (!server) {
       throw new Error(`MCP server ${input.serverId} not found`);
     }
+    const toolMeta = server.tools.find((t) => t.name === input.toolName);
+    const readOnly = Boolean(toolMeta?.readOnly);
     const targetSummary = `${server.name} / ${input.toolName}`;
     const payload = {
       serverId: server.id,
       server: server.name,
       tool: input.toolName,
       arguments: input.arguments,
+      readOnly,
     };
     const now = new Date().toISOString();
-    const matched = this.findMatchingAllowRule("mcp_tool_call", targetSummary, payload);
+    const matched = this.findMatchingRule("mcp_tool_call", targetSummary, payload);
+
+    if (matched?.decision === "deny") {
+      matched.hitCount += 1;
+      const approval: ApprovalRequest = {
+        id: `appr_local_${this.counter++}`,
+        conversationId: input.conversationId,
+        messageId: null,
+        agentPrincipalId: this.snapshot.personalAgent.id,
+        actionType: "mcp_tool_call",
+        targetSummary,
+        payload,
+        editedPayload: null,
+        executionResult: null,
+        rationale: `${input.rationale ?? "调用 MCP 工具"}（命中拒绝规则：${matched.name}）`,
+        status: "rejected",
+        matchedRuleId: matched.id,
+        decidedAt: now,
+        createdAt: now,
+      };
+      this.snapshot.approvals = [approval, ...this.snapshot.approvals];
+      return {
+        approval: structuredClone(approval),
+        autoApproved: false,
+        cardMessage: null,
+        emittedMessage: null,
+        toolOutput: null,
+      };
+    }
 
     if (matched) {
       matched.hitCount += 1;
@@ -1199,26 +1434,70 @@ export class InMemoryWorkbenchBackend {
       throw new Error(`conversation ${input.targetConversationId} not found`);
     }
     const now = new Date().toISOString();
+    const cleanInstruction = input.instruction.trim().replace(/[。.！!]+$/, "");
     const draftText =
       input.draftText?.trim() ||
-      `【静使协同草稿】各位好，关于「${conv.title}」：${input.instruction.trim()}。如无异议，我们按该安排同步推进。`;
+      `【静使协同草稿】各位好，关于「${conv.title}」：${cleanInstruction}。如无异议，我们按该安排同步推进。`;
     const payload = {
       targetConversationId: conv.id,
       targetAgentId: input.targetAgentId,
       text: draftText,
     };
 
-    const matched = this.findMatchingAllowRule("send_message", conv.title, payload);
+    const matched = this.findMatchingRule("send_message", conv.title, payload);
     const taskId = `a2a_local_${this.counter++}`;
+
+    if (matched?.decision === "deny") {
+      matched.hitCount += 1;
+      const approval: ApprovalRequest = {
+        id: `appr_local_${this.counter++}`,
+        conversationId: conv.id,
+        messageId: null,
+        agentPrincipalId: this.snapshot.personalAgent.id,
+        actionType: "send_message",
+        targetSummary: conv.title,
+        payload,
+        editedPayload: null,
+        executionResult: null,
+        rationale: `命中拒绝规则「${matched.name}」，协同外发已拦截`,
+        status: "rejected",
+        matchedRuleId: matched.id,
+        decidedAt: now,
+        createdAt: now,
+      };
+      const task: A2aTask = {
+        id: taskId,
+        initiatorPrincipalId: this.snapshot.personalAgent.id,
+        targetAgentId: input.targetAgentId,
+        conversationId: conv.id,
+        title: `${conv.title} · ${input.instruction.trim().slice(0, 24)}`,
+        status: "rejected",
+        summary: "命中拒绝委托规则，协同外发已被安全策略拦截。",
+        approvalRequestId: approval.id,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.snapshot.approvals = [approval, ...this.snapshot.approvals];
+      this.snapshot.activeTasks = [task, ...this.snapshot.activeTasks];
+      return {
+        task: structuredClone(task),
+        approval: structuredClone(approval),
+        emittedMessage: null,
+        autoApproved: false,
+      };
+    }
 
     if (matched) {
       matched.hitCount += 1;
-      const sent = this.sendMessage({
-        conversationId: conv.id,
-        senderPrincipalId: this.snapshot.personalAgent.id,
-        text: draftText,
-        replyToMessageId: null,
-      });
+      const sent = this.insertMessageInternal(
+        {
+          conversationId: conv.id,
+          senderPrincipalId: this.snapshot.personalAgent.id,
+          text: draftText,
+          replyToMessageId: null,
+        },
+        true,
+      );
       const approval: ApprovalRequest = {
         id: `appr_local_${this.counter++}`,
         conversationId: conv.id,
@@ -1509,46 +1788,53 @@ export async function subscribeWorkbenchEvents(handlers: {
   }
 
   const unlisteners: UnlistenFn[] = [];
-  unlisteners.push(
-    await listen<MessageEnvelope>("zenvio://message/received", (event) => {
-      handlers.onMessageReceived(event.payload);
-    }),
-  );
-  unlisteners.push(
-    await listen<Conversation>("zenvio://conversation/updated", (event) => {
-      handlers.onConversationUpdated(event.payload);
-    }),
-  );
-  unlisteners.push(
-    await listen<ApprovalRequest>("zenvio://approval/updated", (event) => {
-      handlers.onApprovalUpdated(event.payload);
-    }),
-  );
-  unlisteners.push(
-    await listen<AgentStreamEvent>("zenvio://agent/stream", (event) => {
-      handlers.onAgentStream(event.payload);
-    }),
-  );
-  unlisteners.push(
-    await listen<SyncStatusSnapshot>("zenvio://sync/status", (event) => {
-      handlers.onSyncStatus(event.payload);
-    }),
-  );
-  if (handlers.onA2aTaskUpdated) {
-    const cb = handlers.onA2aTaskUpdated;
+  try {
     unlisteners.push(
-      await listen<A2aTask>("zenvio://a2a/task", (event) => {
-        cb(event.payload);
+      await listen<MessageEnvelope>("zenvio://message/received", (event) => {
+        handlers.onMessageReceived(event.payload);
       }),
     );
-  }
-  if (handlers.onSyncEvent) {
-    const cb = handlers.onSyncEvent;
     unlisteners.push(
-      await listen<SyncEvent>("zenvio://sync/event", (event) => {
-        cb(event.payload);
+      await listen<Conversation>("zenvio://conversation/updated", (event) => {
+        handlers.onConversationUpdated(event.payload);
       }),
     );
+    unlisteners.push(
+      await listen<ApprovalRequest>("zenvio://approval/updated", (event) => {
+        handlers.onApprovalUpdated(event.payload);
+      }),
+    );
+    unlisteners.push(
+      await listen<AgentStreamEvent>("zenvio://agent/stream", (event) => {
+        handlers.onAgentStream(event.payload);
+      }),
+    );
+    unlisteners.push(
+      await listen<SyncStatusSnapshot>("zenvio://sync/status", (event) => {
+        handlers.onSyncStatus(event.payload);
+      }),
+    );
+    if (handlers.onA2aTaskUpdated) {
+      const cb = handlers.onA2aTaskUpdated;
+      unlisteners.push(
+        await listen<A2aTask>("zenvio://a2a/task", (event) => {
+          cb(event.payload);
+        }),
+      );
+    }
+    if (handlers.onSyncEvent) {
+      const cb = handlers.onSyncEvent;
+      unlisteners.push(
+        await listen<SyncEvent>("zenvio://sync/event", (event) => {
+          cb(event.payload);
+        }),
+      );
+    }
+  } catch (err) {
+    for (const unlisten of unlisteners) {
+      unlisten();
+    }
+    throw err;
   }
 
   return () => {

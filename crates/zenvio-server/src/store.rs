@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -12,6 +13,33 @@ use zenvio_protocol::{
     SyncEvent, SyncEventKind, SyncPullResponse,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthPrincipal {
+    pub human_id: String,
+    pub agent_id: Option<String>,
+}
+
+impl AuthPrincipal {
+    pub fn can_send_as(&self, sender_principal_id: &str) -> bool {
+        sender_principal_id == self.human_id
+            || self.agent_id.as_deref() == Some(sender_principal_id)
+    }
+
+    pub fn is_agent_sender(&self, sender_principal_id: &str) -> bool {
+        self.agent_id.as_deref() == Some(sender_principal_id)
+    }
+
+    pub fn member_ids(&self) -> Vec<String> {
+        let mut ids = vec![self.human_id.clone()];
+        if let Some(ref agent_id) = self.agent_id {
+            if agent_id != &self.human_id {
+                ids.push(agent_id.clone());
+            }
+        }
+        ids
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -22,6 +50,10 @@ pub enum StoreError {
     LockPoisoned,
     #[error("invalid request: {0}")]
     InvalidInput(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("not found: {0}")]
+    NotFound(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -112,7 +144,9 @@ impl RelayStore {
 
     fn init(&self) -> StoreResult<()> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SERVER_SCHEMA)?;
 
@@ -194,6 +228,21 @@ impl RelayStore {
         Ok(())
     }
 
+    pub fn resolve_auth_principal(&self, human_id: &str) -> StoreResult<AuthPrincipal> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let agent_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM principals WHERE owner_human_id = ?1 AND kind = 'personal_agent' LIMIT 1",
+                params![human_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(AuthPrincipal {
+            human_id: human_id.to_string(),
+            agent_id,
+        })
+    }
+
     pub fn list_principals(&self) -> StoreResult<Vec<Principal>> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let mut stmt = conn.prepare(
@@ -231,13 +280,20 @@ impl RelayStore {
         Ok(out)
     }
 
-    pub fn list_conversations(&self) -> StoreResult<Vec<Conversation>> {
+    pub fn list_conversations_for_caller(
+        &self,
+        caller: &AuthPrincipal,
+    ) -> StoreResult<Vec<Conversation>> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let agent_id = caller.agent_id.as_deref().unwrap_or(&caller.human_id);
         let mut stmt = conn.prepare(
-            "SELECT id, kind, title, created_by, last_message_id, last_activity_at, created_at
-             FROM conversations ORDER BY last_activity_at DESC, id ASC",
+            "SELECT DISTINCT c.id, c.kind, c.title, c.created_by, c.last_message_id, c.last_activity_at, c.created_at
+             FROM conversations c
+             INNER JOIN conversation_members m ON m.conversation_id = c.id
+             WHERE m.principal_id IN (?1, ?2)
+             ORDER BY c.last_activity_at DESC, c.id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![&caller.human_id, agent_id], |row| {
             let kind_str: String = row.get(1)?;
             Ok(Conversation {
                 id: row.get(0)?,
@@ -276,14 +332,27 @@ impl RelayStore {
         Ok(ids)
     }
 
-    pub fn create_conversation(
+    pub fn create_conversation_for_caller(
         &self,
+        caller: &AuthPrincipal,
         input: CreateConversationInput,
     ) -> StoreResult<(Conversation, Option<SyncEvent>)> {
+        if input.kind == ConversationKind::AgentDm {
+            return Err(StoreError::InvalidInput(
+                "agent_dm conversations are local-only and cannot be created on relay".to_string(),
+            ));
+        }
+
         let title = input.title.trim().to_string();
         if title.is_empty() {
             return Err(StoreError::InvalidInput(
                 "conversation title cannot be empty".to_string(),
+            ));
+        }
+
+        if !input.created_by.trim().is_empty() && input.created_by.trim() != caller.human_id {
+            return Err(StoreError::Forbidden(
+                "createdBy must match authenticated principal".to_string(),
             ));
         }
 
@@ -326,6 +395,14 @@ impl RelayStore {
                 .query_map(params![&conv_id], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(mstmt);
+
+            let caller_ids = caller.member_ids();
+            if !member_ids.iter().any(|m| caller_ids.contains(m)) {
+                return Err(StoreError::Forbidden(
+                    "not a member of existing conversation".to_string(),
+                ));
+            }
+
             tx.commit()?;
             return Ok((
                 Conversation {
@@ -344,19 +421,18 @@ impl RelayStore {
 
         let now = Utc::now().to_rfc3339();
         let kind_str = conversation_kind_str(&input.kind);
+        let created_by = caller.human_id.clone();
         tx.execute(
             "INSERT INTO conversations (id, kind, title, created_by, last_message_id, last_activity_at, created_at)
              VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)",
-            params![&conv_id, kind_str, &title, &input.created_by, &now],
+            params![&conv_id, kind_str, &title, &created_by, &now],
         )?;
 
-        let mut dedup_members = Vec::new();
-        if !input.created_by.trim().is_empty() {
-            dedup_members.push(input.created_by.clone());
-        }
+        let mut dedup_members = vec![created_by.clone()];
         for m in input.member_ids {
-            if !m.trim().is_empty() && !dedup_members.contains(&m) {
-                dedup_members.push(m);
+            let trimmed = m.trim().to_string();
+            if !trimmed.is_empty() && !dedup_members.contains(&trimmed) {
+                dedup_members.push(trimmed);
             }
         }
         for member_id in &dedup_members {
@@ -371,7 +447,7 @@ impl RelayStore {
             id: conv_id.clone(),
             kind: input.kind,
             title,
-            created_by: input.created_by,
+            created_by,
             last_message_id: None,
             last_activity_at: now.clone(),
             created_at: now.clone(),
@@ -398,9 +474,10 @@ impl RelayStore {
         Ok((conversation, Some(event)))
     }
 
-    pub fn record_message(
+    pub fn record_message_for_caller(
         &self,
-        input: RelayMessageRequest,
+        caller: &AuthPrincipal,
+        mut input: RelayMessageRequest,
     ) -> StoreResult<(RelayMessageAck, Option<SyncEvent>)> {
         if input.client_msg_id.trim().is_empty()
             || input.conversation_id.trim().is_empty()
@@ -411,8 +488,54 @@ impl RelayStore {
             ));
         }
 
+        if !caller.can_send_as(&input.sender_principal_id) {
+            return Err(StoreError::Forbidden(
+                "senderPrincipalId is not authorized for authenticated token".to_string(),
+            ));
+        }
+
+        if caller.is_agent_sender(&input.sender_principal_id) {
+            input.on_behalf_of_human_id = Some(caller.human_id.clone());
+        } else if input.on_behalf_of_human_id.is_some() {
+            input.on_behalf_of_human_id = None;
+        }
+
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction()?;
+
+        // Require conversation to already exist — never implicitly auto-create
+        let conv_kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM conversations WHERE id = ?1",
+                params![&input.conversation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(kind_str) = conv_kind else {
+            return Err(StoreError::NotFound(format!(
+                "conversation {} does not exist",
+                input.conversation_id
+            )));
+        };
+        if kind_str == "agent_dm" {
+            return Err(StoreError::Forbidden(
+                "agent_dm conversations cannot be relayed".to_string(),
+            ));
+        }
+
+        // Verify authenticated caller is a member of the target conversation
+        let agent_id = caller.agent_id.as_deref().unwrap_or(&caller.human_id);
+        let is_member: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM conversation_members
+             WHERE conversation_id = ?1 AND principal_id IN (?2, ?3)",
+            params![&input.conversation_id, &caller.human_id, agent_id],
+            |row| row.get(0),
+        )?;
+        if is_member == 0 {
+            return Err(StoreError::Forbidden(
+                "caller is not a member of target conversation".to_string(),
+            ));
+        }
 
         let existing: Option<(String, i64, String)> = tx
             .query_row(
@@ -439,27 +562,6 @@ impl RelayStore {
         let now = Utc::now().to_rfc3339();
         let server_msg_id = format!("smsg_{}", Uuid::now_v7());
         let msg_type_str = message_type_str(&input.msg_type);
-
-        // Ensure conversation exists if a client sends to an unannounced local conversation
-        let conv_exists: Option<String> = tx
-            .query_row(
-                "SELECT id FROM conversations WHERE id = ?1",
-                params![&input.conversation_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if conv_exists.is_none() {
-            tx.execute(
-                "INSERT INTO conversations (id, kind, title, created_by, last_message_id, last_activity_at, created_at)
-                 VALUES (?1, 'group', ?1, ?2, NULL, ?3, ?3)",
-                params![&input.conversation_id, &input.sender_principal_id, &now],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO conversation_members (conversation_id, principal_id, joined_at)
-                 VALUES (?1, ?2, ?3)",
-                params![&input.conversation_id, &input.sender_principal_id, &now],
-            )?;
-        }
 
         let placeholder_envelope = MessageEnvelope {
             id: server_msg_id.clone(),
@@ -533,24 +635,44 @@ impl RelayStore {
         Ok((ack, Some(event)))
     }
 
-    pub fn pull_events(&self, cursor: i64, limit: usize) -> StoreResult<SyncPullResponse> {
+    pub fn pull_events_for_caller(
+        &self,
+        caller: &AuthPrincipal,
+        cursor: i64,
+        limit: usize,
+    ) -> StoreResult<SyncPullResponse> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let capped_limit = limit.clamp(1, 500);
         let fetch_limit = (capped_limit + 1) as i64;
+        let agent_id = caller.agent_id.as_deref().unwrap_or(&caller.human_id);
 
         let mut stmt = conn.prepare(
-            "SELECT seq, event_type, conversation_id, payload_json, created_at
-             FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+            "SELECT e.seq, e.event_type, e.conversation_id, e.payload_json, e.created_at
+             FROM events e
+             WHERE e.seq > ?1
+               AND (
+                 e.conversation_id IS NULL
+                 OR EXISTS (
+                   SELECT 1 FROM conversation_members m
+                   WHERE m.conversation_id = e.conversation_id
+                     AND m.principal_id IN (?2, ?3)
+                 )
+               )
+             ORDER BY e.seq ASC
+             LIMIT ?4",
         )?;
-        let rows = stmt.query_map(params![cursor, fetch_limit], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![cursor, &caller.human_id, agent_id, fetch_limit],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )?;
 
         let mut events = Vec::new();
         for row in rows {

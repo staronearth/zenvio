@@ -2,8 +2,8 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::{
-    consume_sse_data_lines, sanitize_error_text, BoxFuture, DeltaCallback, LlmError, LlmProvider,
-    LlmRequest, LlmRole,
+    build_llm_http_client, consume_sse_data_lines, sanitize_error_text, send_with_cancel,
+    BoxFuture, DeltaCallback, LlmError, LlmMessage, LlmProvider, LlmRequest, LlmRole,
 };
 
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -24,7 +24,7 @@ impl Default for AnthropicProvider {
 impl AnthropicProvider {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_llm_http_client(),
         }
     }
 
@@ -42,13 +42,71 @@ impl AnthropicProvider {
             format!("{base}/v1/messages")
         }
     }
+
+    /// Normalize message history for Anthropic Messages API:
+    /// 1. Extract `System` messages into the top-level `system` string.
+    /// 2. Strip leading `Assistant` messages (Anthropic requires the first turn to be `user`),
+    ///    preserving them as prior context inside `system`.
+    /// 3. Coalesce consecutive same-role messages with `\n\n` so roles strictly alternate.
+    pub(crate) fn normalize_messages(raw: &[LlmMessage]) -> (Option<String>, Vec<Value>) {
+        let mut system_parts: Vec<String> = Vec::new();
+        let mut alternating: Vec<(&'static str, String)> = Vec::new();
+
+        for msg in raw {
+            let trimmed = msg.content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match msg.role {
+                LlmRole::System => {
+                    system_parts.push(trimmed.to_string());
+                }
+                LlmRole::User => {
+                    if let Some((last_role, last_content)) = alternating.last_mut() {
+                        if *last_role == "user" {
+                            last_content.push_str("\n\n");
+                            last_content.push_str(&msg.content);
+                            continue;
+                        }
+                    }
+                    alternating.push(("user", msg.content.clone()));
+                }
+                LlmRole::Assistant => {
+                    if alternating.is_empty() {
+                        // Move leading assistant greetings into system context instead of violating Anthropic's user-first rule
+                        system_parts.push(format!("此前静使摘要：\n{trimmed}"));
+                        continue;
+                    }
+                    if let Some((last_role, last_content)) = alternating.last_mut() {
+                        if *last_role == "assistant" {
+                            last_content.push_str("\n\n");
+                            last_content.push_str(&msg.content);
+                            continue;
+                        }
+                    }
+                    alternating.push(("assistant", msg.content.clone()));
+                }
+            }
+        }
+
+        let system = if system_parts.is_empty() {
+            None
+        } else {
+            Some(system_parts.join("\n\n"))
+        };
+        let messages = alternating
+            .into_iter()
+            .map(|(role, content)| json!({ "role": role, "content": content }))
+            .collect();
+        (system, messages)
+    }
 }
 
 impl LlmProvider for AnthropicProvider {
     fn stream_chat<'a>(
         &'a self,
         request: LlmRequest,
-        cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
         mut on_delta: DeltaCallback<'a>,
     ) -> BoxFuture<'a, Result<String, LlmError>> {
         Box::pin(async move {
@@ -57,24 +115,7 @@ impl LlmProvider for AnthropicProvider {
             }
 
             let url = Self::endpoint_url(request.base_url.as_deref());
-            let mut system_parts = Vec::new();
-            let mut messages = Vec::new();
-
-            for msg in &request.messages {
-                match msg.role {
-                    LlmRole::System => {
-                        if !msg.content.trim().is_empty() {
-                            system_parts.push(msg.content.trim().to_string());
-                        }
-                    }
-                    LlmRole::User => {
-                        messages.push(json!({ "role": "user", "content": msg.content }));
-                    }
-                    LlmRole::Assistant => {
-                        messages.push(json!({ "role": "assistant", "content": msg.content }));
-                    }
-                }
-            }
+            let (system, messages) = Self::normalize_messages(&request.messages);
 
             let mut body = json!({
                 "model": request.model,
@@ -83,21 +124,17 @@ impl LlmProvider for AnthropicProvider {
                 "messages": messages,
                 "stream": true,
             });
-            if !system_parts.is_empty() {
-                body["system"] = json!(system_parts.join("\n\n"));
+            if let Some(sys) = system {
+                body["system"] = json!(sys);
             }
 
-            let response = self
+            let builder = self
                 .client
                 .post(&url)
                 .header("x-api-key", &request.api_key)
                 .header("anthropic-version", ANTHROPIC_API_VERSION)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|err| {
-                    LlmError::Network(sanitize_error_text(&err.to_string(), &request.api_key))
-                })?;
+                .json(&body);
+            let response = send_with_cancel(builder, &mut cancel_rx, &request.api_key).await?;
 
             let status = response.status();
             if !status.is_success() {

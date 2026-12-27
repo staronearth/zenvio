@@ -299,6 +299,7 @@ export interface McpToolInfo {
   name: string;
   description: string | null;
   inputSchema: Record<string, unknown>;
+  readOnly?: boolean;
 }
 
 export interface McpServerSummary {
@@ -324,6 +325,7 @@ export interface SaveMcpServerInput {
   args: string[];
   defaultToolPolicy: McpToolPolicy;
   enabled: boolean;
+  trustedStdio?: boolean;
 }
 
 export interface DeleteMcpServerInput {
@@ -375,7 +377,7 @@ export interface SendMessageInput {
 
 export interface SendMessageOutput {
   message: MessageEnvelope;
-  outboxItem: OutboxItem;
+  outboxItem: OutboxItem | null;
 }
 
 export interface ApprovalDecisionOutput {

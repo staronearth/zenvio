@@ -16,7 +16,7 @@ use zenvio_protocol::{
 };
 
 use crate::agent::a2a::LocalA2aRuntime;
-use crate::agent::runtime::{execute_personal_agent_turn, AgentTurnManager};
+use crate::agent::runtime::{execute_personal_agent_turn, AgentTurnContext, AgentTurnManager};
 use crate::approval::ApprovalGateEngine;
 use crate::db::Database;
 use crate::mcp::McpManager;
@@ -51,8 +51,13 @@ pub fn conversation_list(services: State<'_, AppServices>) -> Result<Vec<Convers
 pub fn conversation_create(
     app: AppHandle,
     services: State<'_, AppServices>,
-    input: CreateConversationInput,
+    mut input: CreateConversationInput,
 ) -> Result<Conversation, String> {
+    let active_human = services
+        .db
+        .get_active_human_id()
+        .map_err(|e| e.to_string())?;
+    input.created_by = active_human;
     let (conv, _outbox) = services
         .db
         .create_local_conversation(input)
@@ -87,14 +92,30 @@ pub fn approval_list(services: State<'_, AppServices>) -> Result<Vec<ApprovalReq
 pub fn message_send(
     app: AppHandle,
     services: State<'_, AppServices>,
-    input: SendMessageInput,
+    mut input: SendMessageInput,
 ) -> Result<SendMessageOutput, String> {
+    // P0-2: Derive human sender from active local profile; never allow PersonalAgent bypass
+    let active_human = services
+        .db
+        .get_active_human_id()
+        .map_err(|e| e.to_string())?;
+    let requested = input.sender_principal_id.trim();
+    if !requested.is_empty() && requested != active_human {
+        return Err(
+            "message_send 仅允许以当前人类身份发送，静使外发必须经 Approval Gate 审批门禁"
+                .to_string(),
+        );
+    }
+    input.sender_principal_id = active_human;
+
     let output = services
         .db
         .send_local_message(input)
         .map_err(|e| e.to_string())?;
     let _ = app.emit("zenvio://message/received", &output.message);
-    services.sync.notify_outbox_ready();
+    if output.outbox_item.is_some() {
+        services.sync.notify_outbox_ready();
+    }
     Ok(output)
 }
 
@@ -168,12 +189,14 @@ pub fn mcp_server_save(
         .db
         .save_mcp_server(input, services.secrets.as_ref())
         .map_err(|e| e.to_string())?;
-    Ok(services
+    // P2-2: Evict stale cached tools whenever server config changes or is disabled
+    services.mcp.invalidate(&saved.id);
+    services
         .mcp
         .enrich_servers(vec![saved])
         .into_iter()
         .next()
-        .expect("saved server"))
+        .ok_or_else(|| "failed to load saved MCP server".to_string())
 }
 
 #[tauri::command]
@@ -184,7 +207,9 @@ pub fn mcp_server_delete(
     services
         .db
         .delete_mcp_server(&input.server_id, services.secrets.as_ref())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    services.mcp.invalidate(&input.server_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -207,12 +232,12 @@ pub fn mcp_token_set(
         .db
         .get_mcp_server(&input.server_id, services.secrets.as_ref())
         .map_err(|e| e.to_string())?;
-    Ok(services
+    services
         .mcp
         .enrich_servers(vec![refreshed])
         .into_iter()
         .next()
-        .expect("server"))
+        .ok_or_else(|| "failed to reload MCP server".to_string())
 }
 
 #[tauri::command]
@@ -234,12 +259,12 @@ pub fn mcp_token_delete(
         .db
         .get_mcp_server(&input.server_id, services.secrets.as_ref())
         .map_err(|e| e.to_string())?;
-    Ok(services
+    services
         .mcp
         .enrich_servers(vec![refreshed])
         .into_iter()
         .next()
-        .expect("server"))
+        .ok_or_else(|| "failed to reload MCP server".to_string())
 }
 
 #[tauri::command]
@@ -260,10 +285,22 @@ pub async fn mcp_tool_call(
     services: State<'_, AppServices>,
     input: McpToolCallInput,
 ) -> Result<ProposalOutcome, String> {
-    let server = services
-        .db
-        .get_mcp_server(&input.server_id, services.secrets.as_ref())
-        .map_err(|e| e.to_string())?;
+    let db_clone = Arc::clone(&services.db);
+    let secrets_clone = Arc::clone(&services.secrets);
+    let sid_clone = input.server_id.clone();
+    let (server, active_agent_id) = tokio::task::spawn_blocking(move || {
+        let server = db_clone
+            .get_mcp_server(&sid_clone, secrets_clone.as_ref())
+            .map_err(|e| e.to_string())?;
+        let agent_id = db_clone
+            .get_active_personal_agent_id()
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((server, agent_id))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let read_only = services.mcp.is_tool_read_only(&server.id, &input.tool_name);
     let target_summary = format!("{} / {}", server.name, input.tool_name);
     let rationale = input
         .rationale
@@ -277,7 +314,7 @@ pub async fn mcp_tool_call(
         &services.sync,
         ProposeActionInput {
             conversation_id: input.conversation_id,
-            agent_principal_id: "agent_lin".to_string(),
+            agent_principal_id: active_agent_id,
             action_type: ApprovalActionType::McpToolCall,
             target_summary,
             payload: json!({
@@ -285,6 +322,7 @@ pub async fn mcp_tool_call(
                 "server": server.name,
                 "tool": input.tool_name,
                 "arguments": input.arguments,
+                "readOnly": read_only,
             }),
             rationale,
         },
@@ -343,7 +381,13 @@ pub fn agent_config_get(
     services: State<'_, AppServices>,
     principal_id: Option<String>,
 ) -> Result<Option<AgentConfigSummary>, String> {
-    let target = principal_id.unwrap_or_else(|| "agent_lin".to_string());
+    let target = match principal_id {
+        Some(pid) if !pid.trim().is_empty() => pid,
+        _ => services
+            .db
+            .get_active_personal_agent_id()
+            .map_err(|e| e.to_string())?,
+    };
     services
         .db
         .get_default_agent_config(&target, services.secrets.as_ref())
@@ -413,19 +457,31 @@ pub fn agent_chat_send(
     services: State<'_, AppServices>,
     input: AgentChatInput,
 ) -> Result<AgentChatStartOutput, String> {
+    let active_human = services
+        .db
+        .get_active_human_id()
+        .map_err(|e| e.to_string())?;
+    let active_agent = services
+        .db
+        .get_active_personal_agent_id()
+        .map_err(|e| e.to_string())?;
+
     let sent = services
         .db
         .send_local_message(SendMessageInput {
             conversation_id: input.conversation_id.clone(),
-            sender_principal_id: "human_lin".to_string(),
+            sender_principal_id: active_human,
             text: input.text,
             reply_to_message_id: None,
         })
         .map_err(|e| e.to_string())?;
     let _ = app.emit("zenvio://message/received", &sent.message);
 
+    // P2-5: cancel any prior active turn for this conversation so streams never interleave
+    services.turns.cancel_conversation(&input.conversation_id);
+
     let turn_id = format!("turn_{}", Uuid::now_v7());
-    let cancel_rx = services.turns.register(&turn_id);
+    let cancel_rx = services.turns.register(&turn_id, &input.conversation_id);
 
     let db = Arc::clone(&services.db);
     let secrets = Arc::clone(&services.secrets);
@@ -436,22 +492,22 @@ pub fn agent_chat_send(
 
     tauri::async_runtime::spawn(async move {
         let app_for_events = app.clone();
-        let result = execute_personal_agent_turn(
+        let ctx = AgentTurnContext {
             db,
-            secrets,
-            if mcp_tools_ctx.is_empty() {
+            secret_store: secrets,
+            mcp_tools_context: if mcp_tools_ctx.is_empty() {
                 None
             } else {
                 Some(mcp_tools_ctx)
             },
-            spawn_turn_id.clone(),
-            conv_id,
-            "agent_lin".to_string(),
+            turn_id: spawn_turn_id.clone(),
+            conversation_id: conv_id,
+            agent_principal_id: active_agent,
             cancel_rx,
-            move |event| {
-                let _ = app_for_events.emit("zenvio://agent/stream", &event);
-            },
-        )
+        };
+        let result = execute_personal_agent_turn(ctx, move |event| {
+            let _ = app_for_events.emit("zenvio://agent/stream", &event);
+        })
         .await;
 
         if let Ok(agent_msg) = result {

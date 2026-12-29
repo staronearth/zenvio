@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Zenvio（静使）— 企业个人 Agent 协作平台</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar (desktop) / Bottom nav (mobile) -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">静</div>
+        <div>
+          <div class="brand-title">Zenvio · 静使</div>
+          <div class="brand-sub" id="org-name">星云智造科技</div>
+        </div>
+      </div>
+
+      <section class="switcher-box">
+        <div class="section-eyebrow">员工视角切换器</div>
+        <div id="employee-switcher" class="employee-list"></div>
+      </section>
+
+      <nav class="nav-links" aria-label="主导航">
+        <button class="nav-btn active" data-tab="inbox">
+          <span class="nav-label">决策收件箱</span>
+          <span class="pill pill-accent" id="nav-badge-inbox">0</span>
+        </button>
+        <button class="nav-btn" data-tab="matters">
+          <span class="nav-label">协作事项</span>
+          <span class="pill" id="nav-badge-matters">0</span>
+        </button>
+        <button class="nav-btn" data-tab="calendar">
+          <span class="nav-label">内置日程</span>
+          <span class="pill" id="nav-badge-calendar">0</span>
+        </button>
+        <button class="nav-btn" data-tab="knowledge">
+          <span class="nav-label">知识库与授权</span>
+          <span class="pill" id="nav-badge-kb">0</span>
+        </button>
+        <button class="nav-btn" data-tab="audit">
+          <span class="nav-label">审计日志</span>
+          <span class="pill" id="nav-badge-audit">0</span>
+        </button>
+      </nav>
+
+      <footer class="sidebar-footer">
+        <div class="meta-row">
+          <span class="meta-label">运行模式</span>
+          <span id="runtime-mode-pill" class="mode-tag">本地 Rust 内核</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">模型网关</span>
+          <span id="model-provider-label" class="meta-value">local-deterministic</span>
+        </div>
+        <div class="footer-actions">
+          <button id="btn-server-modal" class="btn btn-ghost btn-sm">服务端连接</button>
+          <button id="btn-reset-demo" class="btn btn-ghost btn-sm">重置演示</button>
+        </div>
+      </footer>
+    </aside>
+
+    <!-- Main workspace -->
+    <main class="main-area">
+      <!-- Top current actor bar + Personal Agent Command Bar -->
+      <header class="topbar">
+        <div class="actor-banner">
+          <div class="actor-avatar" id="actor-avatar">知微</div>
+          <div>
+            <div class="actor-headline">
+              <strong id="actor-name">林知微</strong>
+              <span class="actor-role" id="actor-role">产品部 · 产品负责人</span>
+            </div>
+            <div class="actor-agent" id="actor-agent">个人代理：静使·知微 · 静默处理常规协作，仅在需要判断时打扰您</div>
+          </div>
+          <!-- Mobile quick employee selector -->
+          <select id="mobile-employee-select" class="mobile-select" aria-label="切换员工视角"></select>
+        </div>
+
+        <section class="command-card">
+          <div class="command-header">
+            <span class="section-eyebrow">个人 Agent 指令框（A2A 意图下发）</span>
+            <div class="command-mode-tabs">
+              <button class="chip-btn active" data-cmd-mode="natural">自然语言指令</button>
+              <button class="chip-btn" data-cmd-mode="meeting">结构化约会</button>
+              <button class="chip-btn" data-cmd-mode="inquiry">跨部门查数</button>
+            </div>
+          </div>
+
+          <!-- Natural language mode -->
+          <div id="cmd-panel-natural" class="cmd-panel">
+            <form id="natural-command-form" class="command-input-row">
+              <input
+                id="natural-command-input"
+                type="text"
+                placeholder="告诉您的个人 Agent 目标，例如：帮我约陈墨和苏晚晴开 30 分钟 Q2 发布评审会…"
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn-primary" id="btn-send-command">交由 Agent 执行</button>
+            </form>
+            <div class="presets-row">
+              <span class="presets-label">一键演示场景：</span>
+              <button type="button" class="preset-chip" data-preset="帮我约陈墨开一个30分钟的 Tauri v2 架构对齐会">🗓️ 静默约会（零打断）</button>
+              <button type="button" class="preset-chip" data-preset="帮我约陈墨和苏晚晴开一个30分钟的 Q2 内测发布三方评审会">🤝 跨部门约会（触发审批）</button>
+              <button type="button" class="preset-chip" data-preset="向陈墨和苏晚晴同步 Q2 研发联调进度以及内测留存周报情况">📊 受权知识库自动查数</button>
+              <button type="button" class="preset-chip" data-preset="请向周明远查询 Q2 区域毛利和部门预算剩余情况">🔒 敏感数据升级决策收件箱</button>
+              <button type="button" class="preset-chip" data-preset="向苏晚晴询问下半年海外试点排期与渠道合作计划">❓ 知识库缺失触发人工补充</button>
+            </div>
+          </div>
+
+          <!-- Structured meeting mode -->
+          <form id="cmd-panel-meeting" class="cmd-panel hidden structured-grid">
+            <input id="mtg-title" type="text" placeholder="会议主题（如：Q2 版本验收会）" required />
+            <input id="mtg-agenda" type="text" placeholder="会议议题/期望目标" required />
+            <div class="inline-field">
+              <label>时长</label>
+              <select id="mtg-duration">
+                <option value="30" selected>30 分钟</option>
+                <option value="45">45 分钟</option>
+                <option value="60">60 分钟</option>
+                <option value="90">90 分钟</option>
+              </select>
+            </div>
+            <div class="attendee-picker" id="mtg-attendees"></div>
+            <button type="submit" class="btn btn-primary">发起 A2A 日程协商</button>
+          </form>
+
+          <!-- Structured inquiry mode -->
+          <form id="cmd-panel-inquiry" class="cmd-panel hidden structured-grid">
+            <input id="inq-topic" type="text" placeholder="问询主题（如：Q2 进度与数据汇总）" required />
+            <input id="inq-question" type="text" placeholder="具体问题（Agent 将优先检索对方受权知识库）" required />
+            <div class="inline-field">
+              <label>密级</label>
+              <select id="inq-level">
+                <option value="org_public">组织公开</option>
+                <option value="department" selected>部门受权</option>
+                <option value="sensitive">敏感机密</option>
+              </select>
+            </div>
+            <div class="attendee-picker" id="inq-targets"></div>
+            <button type="submit" class="btn btn-primary">发起 A2A 跨部门问询</button>
+          </form>
+        </section>
+      </header>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- Tab Panels -->
+      <section class="workspace-content">
+        <!-- 1. Decision Inbox (Needs You) -->
+        <div id="tab-inbox" class="tab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>决策收件箱（Needs You）</h2>
+              <p class="panel-desc">个人 Agent 无法静默处理、或涉及敏感信息与日程冲突的事项会以简洁卡片送达此处。</p>
+            </div>
+          </div>
+          <div id="pending-decisions-list" class="card-stack"></div>
+          <div id="resolved-decisions-section" class="sub-section hidden">
+            <h3>近期已处理决策</h3>
+            <div id="resolved-decisions-list" class="card-stack"></div>
+          </div>
+        </div>
+
+        <!-- 2. Collaborative Matters Timeline -->
+        <div id="tab-matters" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>协作事项时间线（Matters）</h2>
+              <p class="panel-desc">以事项为单位沉淀 A2A 信封协商轨迹、自动汇总结论、行动项与行内人工补充，彻底告别碎片群聊。</p>
+            </div>
+          </div>
+          <div id="matters-list" class="card-stack"></div>
+        </div>
+
+        <!-- 3. Built-in Calendar -->
+        <div id="tab-calendar" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>内置日程（UTC+8）</h2>
+              <p class="panel-desc">个人 Agent 基于此日程自动计算多方公共空闲时段并完成锁定预订。</p>
+            </div>
+          </div>
+          <form id="calendar-add-form" class="mini-form-card">
+            <input id="cal-title" type="text" placeholder="新增日程标题（如：客户方案评审）" required />
+            <input id="cal-date" type="date" required />
+            <input id="cal-start-time" type="time" value="11:00" required />
+            <input id="cal-end-time" type="time" value="12:00" required />
+            <button type="submit" class="btn btn-secondary">添加日程</button>
+          </form>
+          <div id="calendar-list" class="card-stack"></div>
+        </div>
+
+        <!-- 4. Authorized Knowledge Base & Policy -->
+        <div id="tab-knowledge" class="tab-panel hidden">
+          <div class="two-col-grid">
+            <div>
+              <div class="panel-header">
+                <div>
+                  <h2>受权知识库（当前视角可见）</h2>
+                  <p class="panel-desc">严格遵循 Org / Department / Employee 三层隔离；其他员工的敏感或个人条目不会在此暴露。</p>
+                </div>
+              </div>
+              <form id="kb-add-form" class="mini-form-card vertical">
+                <div class="form-row-2">
+                  <input id="kb-title" type="text" placeholder="条目名称（如：Q2 试点客户反馈）" required />
+                  <select id="kb-level">
+                    <option value="org_public">组织公开（OrgPublic）</option>
+                    <option value="department" selected>部门受权（Department）</option>
+                    <option value="personal">员工个人（Personal）</option>
+                    <option value="sensitive">敏感机密（Sensitive）</option>
+                  </select>
+                </div>
+                <input id="kb-tags" type="text" placeholder="标签（逗号分隔，如：Q2, 进度, 试点）" />
+                <textarea id="kb-content" rows="2" placeholder="知识库正文内容…" required></textarea>
+                <button type="submit" class="btn btn-secondary">写入我的知识库</button>
+              </form>
+              <div id="kb-list" class="card-stack"></div>
+            </div>
+
+            <div>
+              <div class="panel-header">
+                <div>
+                  <h2>个人 Agent 授权规则</h2>
+                  <p class="panel-desc">定义您的个人 Agent 哪些事项可静默自动处理（AutoReply），哪些必须送入决策收件箱。</p>
+                </div>
+              </div>
+              <form id="policy-form" class="card policy-card">
+                <label class="toggle-row">
+                  <span>同部门常规会议自动确认</span>
+                  <input id="pol-same-dept" type="checkbox" />
+                </label>
+                <label class="toggle-row">
+                  <span>跨部门会议空闲时自动确认</span>
+                  <input id="pol-cross-dept" type="checkbox" />
+                </label>
+                <label class="toggle-row">
+                  <span>允许跨部门 Agent 自动查询本部门（Department）条目</span>
+                  <input id="pol-cross-kb" type="checkbox" />
+                </label>
+                <label class="field-row">
+                  <span>自动确认会议最大时长（分钟）</span>
+                  <input id="pol-max-min" type="number" min="15" max="180" step="15" />
+                </label>
+                <label class="field-row">
+                  <span>知识库自动回复最高密级</span>
+                  <select id="pol-kb-max">
+                    <option value="org_public">仅组织公开（OrgPublic）</option>
+                    <option value="department">部门受权及以下（Department）</option>
+                    <option value="personal">含员工个人（Personal）</option>
+                  </select>
+                </label>
+                <label class="field-row">
+                  <span>强制人工审批敏感关键词（逗号分隔）</span>
+                  <input id="pol-keywords" type="text" />
+                </label>
+                <button type="submit" class="btn btn-primary">保存授权策略</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- 5. Audit Log -->
+        <div id="tab-audit" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>全链路审计日志（Audit Log）</h2>
+              <p class="panel-desc">所有 A2A 信封派发、受权知识库检索、静默自动答复、决策审批、权限拦截与行内备注均不可篡改记录。</p>
+            </div>
+          </div>
+          <div id="audit-list" class="card audit-table-wrap"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Server Connection Modal -->
+  <div id="server-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>服务端连接配置</h3>
+      <p class="panel-desc">
+        Tauri v2 客户端默认使用内置 Rust 核心引擎（无需启动额外服务）。如需连接私有化部署的 <code>zenvio-server</code>，请填写服务端地址（留空则切回本地内核）。
+      </p>
+      <input id="server-url-input" type="url" placeholder="例如：http://127.0.0.1:3721（留空=本地内核）" />
+      <div class="modal-actions">
+        <button id="btn-close-modal" class="btn btn-ghost">取消</button>
+        <button id="btn-save-server" class="btn btn-primary">应用连接</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

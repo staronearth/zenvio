@@ -1,0 +1,19 @@
+[package]
+name = "zenvio-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core A2A collaboration engine, 3-layer permission isolation, calendar, authorized KB, and OpenAI-compatible gateway for Zenvio (静使)"
+
+[dependencies]
+zenvio-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+tracing = { workspace = true }

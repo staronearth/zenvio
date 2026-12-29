@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify Zenvio UI bundle
+        run: npm --prefix apps/zenvio-app run build
+
+      - name: Check Rust workspace (including Tauri v2 client)
+        run: cargo check --workspace --all-targets
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace

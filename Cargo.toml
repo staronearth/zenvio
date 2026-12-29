@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zenvio-protocol",
+    "crates/zenvio-core",
+    "crates/zenvio-server",
+    "apps/zenvio-app/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Zenvio Contributors"]
+
+[workspace.dependencies]
+zenvio-protocol = { path = "crates/zenvio-protocol" }
+zenvio-core = { path = "crates/zenvio-core" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "net", "time"] }
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }

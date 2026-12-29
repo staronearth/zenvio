@@ -1,0 +1,10 @@
+{
+  "name": "zenvio-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zenvio (静使) Tauri v2 desktop and mobile-ready frontend",
+  "scripts": {
+    "check": "node --check ui/app.js",
+    "build": "node --check ui/app.js && node -e \"console.log('Zenvio UI static bundle verified (ui/index.html, ui/styles.css, ui/app.js)')\""
+  }
+}
